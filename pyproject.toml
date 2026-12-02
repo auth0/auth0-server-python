@@ -14,7 +14,7 @@ packages = [
 python = ">=3.10"
 cryptography = ">=45.0.1" # pyjwt has a weak dependency on cryptography
 pyjwt = ">=2.8.0"
-authlib = ">=1.9.1,<2.0"
+authlib = "^1.9.1"
 httpx = "^0.28.1"
 pydantic = "^2.10.6"
 jwcrypto = "^1.5.7"
