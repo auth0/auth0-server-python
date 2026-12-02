@@ -12,7 +12,7 @@ Implements embedded passwordless login for a client:
 Tokens never leave the server. The browser holds only the opaque session.
 """
 
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 import jwt
 
@@ -63,7 +63,7 @@ class PasswordlessClient:
     async def start(
         self,
         options: StartPasswordlessOptions,
-        store_options: Optional[dict[str, Any]] = None,
+        store_options: dict[str, Any] | None = None,
     ) -> PasswordlessStartResult:
         """
         Start a passwordless flow by sending an OTP code or a magic link.
@@ -172,7 +172,7 @@ class PasswordlessClient:
     async def verify(
         self,
         options: VerifyPasswordlessOtpOptions,
-        store_options: Optional[dict[str, Any]] = None,
+        store_options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Verify a passwordless OTP and establish a server-side session.
@@ -304,7 +304,7 @@ class PasswordlessClient:
         self,
         options: StartPasswordlessEmailOptions,
         origin_domain: str,
-        store_options: Optional[dict[str, Any]],
+        store_options: dict[str, Any] | None,
     ) -> tuple[dict[str, Any], tuple[str, TransactionData]]:
         """
         Build the magic-link ``authParams`` and the transaction to persist.
@@ -358,7 +358,7 @@ class PasswordlessClient:
             return scope
         return " ".join(["openid", *scopes])
 
-    def _sanitize_caller_auth_params(self, auth_params: Optional[dict[str, Any]]) -> dict[str, Any]:
+    def _sanitize_caller_auth_params(self, auth_params: dict[str, Any] | None) -> dict[str, Any]:
         """
         Copy caller-supplied auth params, forwarding only allowlisted keys.
 
@@ -390,7 +390,7 @@ class PasswordlessClient:
         self,
         token_response: dict[str, Any],
         origin_domain: str,
-        origin_issuer: Optional[str],
+        origin_issuer: str | None,
         metadata: dict[str, Any],
     ) -> tuple[UserClaims, dict[str, Any]]:
         """Verify the ID token from the OTP exchange and return its claims."""
@@ -450,7 +450,7 @@ class PasswordlessClient:
             return {}
 
     @staticmethod
-    def _retry_after(response) -> Optional[int]:
+    def _retry_after(response) -> int | None:
         """
         Return the ``Retry-After`` delay in seconds, or None when absent or
         not an integer count (the HTTP-date form is not interpreted).
@@ -464,7 +464,7 @@ class PasswordlessClient:
             return None
 
     @staticmethod
-    def _raw_text(response) -> Optional[str]:
+    def _raw_text(response) -> str | None:
         """
         Return the response body text, truncated, for diagnosing a non-JSON
         error body.

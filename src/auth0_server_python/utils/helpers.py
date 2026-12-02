@@ -4,7 +4,7 @@ import secrets
 import string
 import time
 import unicodedata
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from auth0_server_python.auth_types import DomainResolverContext
@@ -51,7 +51,7 @@ class State:
     def update_state_data(
         cls,
         audience: str,
-        state_data: Optional[dict[str, Any]],
+        state_data: dict[str, Any] | None,
         token_endpoint_response: dict[str, Any]
     ) -> dict[str, Any]:
         """
@@ -194,7 +194,7 @@ class State:
         }
 
     @classmethod
-    def is_session_ceiling_reached(cls, session_expires_at: Optional[int]) -> bool:
+    def is_session_ceiling_reached(cls, session_expires_at: int | None) -> bool:
         """
         True when the session ceiling has been reached (applying negative
         leeway for clock skew). None means no ceiling was asserted, so the
@@ -207,7 +207,7 @@ class State:
 
     @classmethod
     def is_session_ceiling_in_past(
-        cls, session_expires_at: Optional[int], issued_at: Optional[int] = None
+        cls, session_expires_at: int | None, issued_at: int | None = None
     ) -> bool:
         """
         True when the session ceiling is already in the past at login.
@@ -279,7 +279,7 @@ class URL:
     def create_logout_url(
         domain: str,
         client_id: str,
-        return_to: Optional[str] = None,
+        return_to: str | None = None,
         federated: bool = False,
     ) -> str:
         """
@@ -308,7 +308,7 @@ class URL:
 # Domain Resolver Utilities
 # =============================================================================
 
-def build_domain_resolver_context(store_options: Optional[dict[str, Any]]) -> 'DomainResolverContext':
+def build_domain_resolver_context(store_options: dict[str, Any] | None) -> 'DomainResolverContext':
     """
     Build DomainResolverContext from store_options.
 

@@ -7,7 +7,7 @@ import json
 import ssl
 import time
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional
 
 import httpx
 
@@ -63,21 +63,19 @@ class MfaClient:
 
     def __init__(
         self,
-        domain: Union[str, Callable, None],
+        domain: str | Callable | None,
         client_id: str,
         client_secret: str,
         secret: str,
         state_store=None,
         state_identifier: str = "_a0_session",
-        headers: Optional[dict[str, str]] = None,
-        session_establisher: Optional[
-            Callable[..., Awaitable[None]]
-        ] = None,
+        headers: dict[str, str] | None = None,
+        session_establisher: Callable[..., Awaitable[None]] | None = None,
         mfa_token_ttl: int = DEFAULT_MFA_TOKEN_TTL,
-        apply_client_authentication: Optional[Callable] = None,
+        apply_client_authentication: Callable | None = None,
         use_mtls: bool = False,
-        ssl_context: Optional[ssl.SSLContext] = None,
-        token_endpoint_resolver: Optional[Callable[..., Awaitable[str]]] = None,
+        ssl_context: ssl.SSLContext | None = None,
+        token_endpoint_resolver: Callable[..., Awaitable[str]] | None = None,
     ):
         if callable(domain):
             self._domain = None
@@ -116,7 +114,7 @@ class MfaClient:
 
     async def _resolve_base_url(
         self,
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> str:
         """Resolve domain and return base URL for API calls."""
         if self._domain_resolver:
@@ -144,7 +142,7 @@ class MfaClient:
         raw_mfa_token: str,
         audience: str,
         scope: str,
-        mfa_requirements: Optional[MfaRequirements] = None,
+        mfa_requirements: MfaRequirements | None = None,
     ) -> str:
         """Encrypt an MFA token with context for secure client-side storage."""
         context = MfaTokenContext(
@@ -208,7 +206,7 @@ class MfaClient:
         scope: str,
         default_description: str,
         store_pending: bool = False,
-        store_options: Optional[dict[str, Any]] = None,
+        store_options: dict[str, Any] | None = None,
     ) -> None:
         """
         Encrypt the server-issued mfa_token and raise MfaRequiredError.
@@ -268,7 +266,7 @@ class MfaClient:
     async def list_authenticators(
         self,
         options: dict[str, Any],
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> list[AuthenticatorResponse]:
         """
         Lists all MFA authenticators enrolled by the user.
@@ -317,7 +315,7 @@ class MfaClient:
     async def enroll_authenticator(
         self,
         options: dict[str, Any],
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> EnrollmentResponse:
         """
         Enrolls a new MFA authenticator for the user.
@@ -406,7 +404,7 @@ class MfaClient:
     async def challenge_authenticator(
         self,
         options: dict[str, Any],
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> ChallengeResponse:
         """
         Initiates an MFA challenge for user verification.
@@ -479,7 +477,7 @@ class MfaClient:
     async def verify(
         self,
         options: dict[str, Any],
-        store_options: Optional[dict[str, Any]] = None,
+        store_options: dict[str, Any] | None = None,
         dpop_key: Optional["jwk.JWK"] = None,
     ) -> MfaVerifyResponse:
         """
@@ -638,7 +636,7 @@ class MfaClient:
         self,
         verify_response: MfaVerifyResponse,
         options: dict[str, Any],
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> None:
         """
         Persist MFA verification tokens to the state store.

@@ -5,7 +5,8 @@ Handles pre-login anon@ identity operations against the Auth0 anonymous session 
 
 import json
 import time
-from typing import Any, Callable, Optional, Union
+from collections.abc import Callable
+from typing import Any
 
 import httpx
 from pydantic import ValidationError
@@ -56,15 +57,15 @@ class AnonymousClient:
 
     def __init__(
         self,
-        domain: Union[str, Callable, None],
+        domain: str | Callable | None,
         client_id: str,
-        client_secret: Optional[str],
+        client_secret: str | None,
         anonymous_store=None,
-        default_audience: Optional[str] = None,
-        default_scope: Optional[str] = None,
-        headers: Optional[dict[str, str]] = None,
-        client_assertion_signing_key: Optional[str] = None,
-        client_assertion_signing_alg: Optional[str] = None,
+        default_audience: str | None = None,
+        default_scope: str | None = None,
+        headers: dict[str, str] | None = None,
+        client_assertion_signing_key: str | None = None,
+        client_assertion_signing_alg: str | None = None,
     ):
         if callable(domain):
             self._domain = None
@@ -129,7 +130,7 @@ class AnonymousClient:
         elif self._client_secret:
             body["client_secret"] = self._client_secret
 
-    async def _resolve_domain(self, store_options: Optional[dict[str, Any]] = None) -> str:
+    async def _resolve_domain(self, store_options: dict[str, Any] | None = None) -> str:
         """Resolve the tenant domain from the configured resolver or static value.
 
         Args:
@@ -160,10 +161,10 @@ class AnonymousClient:
         self,
         domain: str,
         *,
-        audience: Optional[str],
-        scope: Optional[str],
-        metadata: Optional[dict[str, Any]],
-        store_options: Optional[dict[str, Any]],
+        audience: str | None,
+        scope: str | None,
+        metadata: dict[str, Any] | None,
+        store_options: dict[str, Any] | None,
     ) -> AnonymousSession:
         """Create a fresh anonymous session against a resolved domain.
 
@@ -256,9 +257,9 @@ class AnonymousClient:
     async def _remint(
         self,
         context: AnonymousSessionContext,
-        audience: Optional[str],
-        scope: Optional[str],
-        store_options: Optional[dict[str, Any]],
+        audience: str | None,
+        scope: str | None,
+        store_options: dict[str, Any] | None,
     ) -> AnonymousSession:
         """Re-mint an access token using the stored session token.
 
@@ -358,7 +359,7 @@ class AnonymousClient:
     async def _delete_if_unchanged(
         self,
         context: AnonymousSessionContext,
-        store_options: Optional[dict[str, Any]],
+        store_options: dict[str, Any] | None,
     ) -> None:
         """Delete the stored session only if it still holds context's session token.
 
@@ -383,7 +384,7 @@ class AnonymousClient:
 
     async def _mint_transfer_token(
         self, session_token: str, origin_domain: str
-    ) -> Optional[str]:
+    ) -> str | None:
         """Exchange a session token for a transfer ticket.
 
         Args:
@@ -415,7 +416,7 @@ class AnonymousClient:
         return token_response.anon_transfer_token
 
     async def _end_session_if_active(
-        self, store_options: Optional[dict[str, Any]] = None
+        self, store_options: dict[str, Any] | None = None
     ) -> None:
         """Clear the local anonymous session on authenticated logout, if one is active.
 
@@ -436,8 +437,8 @@ class AnonymousClient:
             return
 
     async def exchange_transfer_token_for_injection(
-        self, origin_domain: str, store_options: Optional[dict[str, Any]] = None
-    ) -> Optional[str]:
+        self, origin_domain: str, store_options: dict[str, Any] | None = None
+    ) -> str | None:
         """Mint a short-lived transfer ticket from the active session for login injection.
 
         Args:
@@ -471,12 +472,12 @@ class AnonymousClient:
 
     async def create_session(
         self,
-        options: Optional[Union[CreateAnonymousSessionOptions, dict[str, Any]]] = None,
+        options: CreateAnonymousSessionOptions | dict[str, Any] | None = None,
         *,
-        audience: Optional[str] = None,
-        scope: Optional[str] = None,
-        metadata: Optional[dict[str, Any]] = None,
-        store_options: Optional[dict[str, Any]] = None,
+        audience: str | None = None,
+        scope: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        store_options: dict[str, Any] | None = None,
     ) -> AnonymousSession:
         """Mint a fresh anon@<uuid> identity.
 
@@ -522,10 +523,10 @@ class AnonymousClient:
 
     async def get_token(
         self,
-        store_options: Optional[dict[str, Any]] = None,
+        store_options: dict[str, Any] | None = None,
         *,
-        audience: Optional[str] = None,
-        scope: Optional[str] = None,
+        audience: str | None = None,
+        scope: str | None = None,
     ) -> AnonymousSession:
         """Return a valid anonymous access token, renewing or re-minting as needed.
 
@@ -591,7 +592,7 @@ class AnonymousClient:
 
         return await self._remint(context, eff_audience, eff_scope, store_options)
 
-    async def logout(self, store_options: Optional[dict[str, Any]] = None) -> None:
+    async def logout(self, store_options: dict[str, Any] | None = None) -> None:
         """Clear the locally-held anonymous session without revoking issued tokens.
 
         Args:
@@ -607,8 +608,8 @@ class AnonymousClient:
         await self._anonymous_store.delete(ANON_IDENTIFIER, options=store_options)
 
     async def get_session(
-        self, store_options: Optional[dict[str, Any]] = None
-    ) -> Optional[AnonymousSessionData]:
+        self, store_options: dict[str, Any] | None = None
+    ) -> AnonymousSessionData | None:
         """Return stored anonymous session identity without calling Auth0.
 
         Args:

@@ -1,15 +1,16 @@
 # Common Pitfalls
 
-## 1. Python 3.9 is the floor — CI proves it on every PR
+## 1. Python 3.10 is the floor - CI proves it on every PR
 
-`pyproject.toml` declares `python = ">=3.9"` and `.ruff.toml` sets `target-version = "py39"`; the
-version matrix CI actually runs lives in `.github/workflows/test.yml`. So:
+`pyproject.toml` declares `python = ">=3.10"` and `.ruff.toml` sets `target-version = "py310"`.
+The version matrix CI actually runs lives in `.github/workflows/test.yml`. So:
 
-- `Optional[X]` / `Union[X, Y]`, **not** `X | None` (PEP 604 is 3.10+)
-- `match` statements, `ParamSpec` defaults, and `itertools.pairwise` are unavailable
-- `dict[str, Any]` / `list[...]` builtin generics **are** fine (3.9 supports them) and are the house style
+- Use `X | None` / `X | Y` (PEP 604), **not** `Optional[X]` / `Union[X, Y]`. Ruff's pyupgrade rules (`UP007`, `UP045`) flag the old forms.
+- Import `Callable` from `collections.abc`, not `typing`.
+- 3.11+ features are unavailable: `typing.Self`, `enum.StrEnum`, `asyncio.TaskGroup`, `asyncio.timeout`, `tomllib`, `ExceptionGroup`.
+- `dict[str, Any]` / `list[...]` builtin generics are the house style.
 
-A 3.10-only construct passes locally on a newer interpreter and fails only the 3.9 leg.
+A 3.11+ construct passes locally on a newer interpreter and fails only the 3.10 leg.
 
 ## 2. `ruff format` is not a CI gate, and the tree is not format-clean
 
