@@ -16,6 +16,8 @@ The Auth0 Server Python SDK is a library for implementing user authentication in
 
 ### 1. Install the SDK
 
+_This library requires Python 3.10+._
+
 ```shell
 pip install auth0-server-python
 ```

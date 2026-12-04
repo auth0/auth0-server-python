@@ -4,13 +4,15 @@ Handles authentication flows, token management, and user sessions.
 """
 
 import asyncio
+import inspect
 import json
 import logging
 import ssl
 import time
 import warnings
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar, Union
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
 
 if TYPE_CHECKING:
     from jwcrypto import jwk
@@ -153,25 +155,25 @@ class ServerClient(Generic[TStoreOptions]):
 
     def __init__(
         self,
-        domain: Union[str, Callable[[Optional[dict[str, Any]]], str]] = None,
+        domain: str | Callable[[dict[str, Any] | None], str] = None,
         client_id: str = None,
         client_secret: str = None,
-        client_assertion_signing_key: Optional[str] = None,
-        client_assertion_signing_alg: Optional[str] = None,
-        redirect_uri: Optional[str] = None,
+        client_assertion_signing_key: str | None = None,
+        client_assertion_signing_alg: str | None = None,
+        redirect_uri: str | None = None,
         secret: str = None,
         transaction_store=None,
         state_store=None,
         anonymous_store=None,
         transaction_identifier: str = "_a0_tx",
         state_identifier: str = "_a0_session",
-        authorization_params: Optional[dict[str, Any]] = None,
+        authorization_params: dict[str, Any] | None = None,
         pushed_authorization_requests: bool = False,
-        organization: Optional[str] = None,
+        organization: str | None = None,
         mfa_token_ttl: int = DEFAULT_MFA_TOKEN_TTL,
         enterprise_connect: bool = False,
         use_mtls: bool = False,
-        ssl_context: Optional[ssl.SSLContext] = None,
+        ssl_context: ssl.SSLContext | None = None,
         clear_anonymous_session_on_login: bool = True,
     ):
         """
@@ -399,7 +401,7 @@ class ServerClient(Generic[TStoreOptions]):
             if not callable(cls_attr) or name in _EC_ALLOWED_METHODS:
                 continue
             _n = name
-            if asyncio.iscoroutinefunction(cls_attr):
+            if inspect.iscoroutinefunction(cls_attr):
                 async def _stub(*args, _method=_n, **kwargs):
                     raise EnterpriseConnectError(
                         EnterpriseConnectErrorCode.NOT_SUPPORTED,
@@ -427,7 +429,7 @@ class ServerClient(Generic[TStoreOptions]):
         metadata = await self._get_oidc_metadata_cached(domain)
         return self._resolve_token_endpoint(metadata)
 
-    def _resolve_token_endpoint(self, metadata: dict) -> Optional[str]:
+    def _resolve_token_endpoint(self, metadata: dict) -> str | None:
         """Return the token endpoint, routed to the mTLS alias when mTLS is enabled.
 
         Returns:
@@ -449,7 +451,7 @@ class ServerClient(Generic[TStoreOptions]):
             return endpoint
         return metadata.get("token_endpoint")
 
-    def _resolve_par_endpoint(self, metadata: dict) -> Optional[str]:
+    def _resolve_par_endpoint(self, metadata: dict) -> str | None:
         """Return the PAR endpoint, routed to the mTLS alias when mTLS is enabled.
 
         Under mTLS, raises ConfigurationError immediately if the alias is absent.
@@ -469,7 +471,7 @@ class ServerClient(Generic[TStoreOptions]):
 
     def _apply_client_authentication(
         self, params: dict, issuer: str, in_body: bool = False
-    ) -> Optional[tuple[str, str]]:
+    ) -> tuple[str, str] | None:
         """
         Apply client authentication to an outgoing token request.
 
@@ -547,7 +549,7 @@ class ServerClient(Generic[TStoreOptions]):
                 )
         return self._domain
 
-    def _get_session_domain(self, state_data_dict: dict) -> Optional[str]:
+    def _get_session_domain(self, state_data_dict: dict) -> str | None:
         """
         Get session domain with 3-tier fallback for backward compatibility.
 
@@ -577,7 +579,7 @@ class ServerClient(Generic[TStoreOptions]):
         return None
 
     async def _verify_and_decode_jwt(
-        self, token: str, jwks: dict, audience: Optional[str] = None
+        self, token: str, jwks: dict, audience: str | None = None
     ) -> dict:
         """
         Find signing key in JWKS by kid and decode JWT.
@@ -787,7 +789,7 @@ class ServerClient(Generic[TStoreOptions]):
 
     async def start_interactive_login(
         self,
-        options: Optional[StartInteractiveLoginOptions] = None,
+        options: StartInteractiveLoginOptions | None = None,
         store_options: dict = None
     ) -> str:
         """
@@ -1152,12 +1154,12 @@ class ServerClient(Generic[TStoreOptions]):
         token_response: dict[str, Any],
         user_claims: "UserClaims",
         origin_domain: str,
-        audience: Optional[str],
-        session_expires_at: Optional[int],
-        issued_at: Optional[int],
-        id_token_claims: Optional[dict[str, Any]] = None,
-        user_info: Optional[dict[str, Any]] = None,
-        store_options: Optional[dict[str, Any]] = None,
+        audience: str | None,
+        session_expires_at: int | None,
+        issued_at: int | None,
+        id_token_claims: dict[str, Any] | None = None,
+        user_info: dict[str, Any] | None = None,
+        store_options: dict[str, Any] | None = None,
     ) -> StateData:
         """
         Build and persist a session ``StateData`` from a token endpoint response.
@@ -1224,9 +1226,9 @@ class ServerClient(Generic[TStoreOptions]):
         transaction_data: "TransactionData",
         token_response: dict[str, Any],
         user_claims: Optional["UserClaims"],
-        id_token: Optional[str],
+        id_token: str | None,
         origin_domain: str,
-        store_options: Optional[dict[str, Any]] = None,
+        store_options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Finish an Enterprise Connect login without persisting a session.
@@ -1283,8 +1285,8 @@ class ServerClient(Generic[TStoreOptions]):
         *,
         verify_response: MfaVerifyResponse,
         audience: str,
-        scope: Optional[str],
-        store_options: Optional[dict[str, Any]] = None,
+        scope: str | None,
+        store_options: dict[str, Any] | None = None,
     ) -> None:
         """
         Create the initial SDK session after a first-login MFA flow completes.
@@ -1346,7 +1348,7 @@ class ServerClient(Generic[TStoreOptions]):
         await self._clear_anonymous_session_after_login(store_options)
 
     async def _clear_anonymous_session_after_login(
-        self, store_options: Optional[dict[str, Any]] = None
+        self, store_options: dict[str, Any] | None = None
     ) -> None:
         """Clear the anonymous session after a successful interactive login.
 
@@ -1368,7 +1370,7 @@ class ServerClient(Generic[TStoreOptions]):
     # ============================================================================
 
     async def _is_session_expired_by_ceiling(
-        self, state_data_dict: dict, store_options: Optional[dict[str, Any]] = None
+        self, state_data_dict: dict, store_options: dict[str, Any] | None = None
     ) -> bool:
         """
         Enforce the IPSIE session_expiry ceiling on a session read.
@@ -1384,7 +1386,7 @@ class ServerClient(Generic[TStoreOptions]):
             return True
         return False
 
-    async def get_user(self, store_options: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+    async def get_user(self, store_options: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """
         Retrieves the user from the store, or None if no user found.
 
@@ -1420,7 +1422,7 @@ class ServerClient(Generic[TStoreOptions]):
             return state_data.get("user")
         return None
 
-    async def get_session(self, store_options: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+    async def get_session(self, store_options: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """
         Retrieve the user session from the store, or None if no session found.
 
@@ -1460,8 +1462,8 @@ class ServerClient(Generic[TStoreOptions]):
 
     async def logout(
         self,
-        options: Optional[LogoutOptions] = None,
-        store_options: Optional[dict[str, Any]] = None
+        options: LogoutOptions | None = None,
+        store_options: dict[str, Any] | None = None
     ) -> str:
         options = options or LogoutOptions()
 
@@ -1507,7 +1509,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def handle_backchannel_logout(
         self,
         logout_token: str,
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> None:
         """
         Handles backchannel logout requests.
@@ -1609,9 +1611,9 @@ class ServerClient(Generic[TStoreOptions]):
 
     async def get_access_token(
         self,
-        store_options: Optional[dict[str, Any]] = None,
-        audience: Optional[str] = None,
-        scope: Optional[str] = None,
+        store_options: dict[str, Any] | None = None,
+        audience: str | None = None,
+        scope: str | None = None,
     ) -> str:
         """
         Retrieves the access token from the store, or calls Auth0 when the access token
@@ -1842,9 +1844,9 @@ class ServerClient(Generic[TStoreOptions]):
 
     def _merge_scope_with_defaults(
         self,
-        request_scope: Optional[str],
-        audience: Optional[str]
-    ) -> Optional[str]:
+        request_scope: str | None,
+        audience: str | None
+    ) -> str | None:
         """Helper: Merges requested scopes with default authorization params."""
         audience = audience or self.DEFAULT_AUDIENCE_STATE_KEY
         default_scopes = ""
@@ -1866,9 +1868,9 @@ class ServerClient(Generic[TStoreOptions]):
     def _find_matching_token_set(
         self,
         token_sets: list[dict[str, Any]],
-        audience: Optional[str],
-        scope: Optional[str]
-    ) -> Optional[dict[str, Any]]:
+        audience: str | None,
+        scope: str | None
+    ) -> dict[str, Any] | None:
         """Helper: Finds a token set matching the requested audience and scopes."""
         audience = audience or self.DEFAULT_AUDIENCE_STATE_KEY
         requested_scopes = set(scope.split()) if scope else set()
@@ -1895,7 +1897,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def login_backchannel(
         self,
         options: dict[str, Any],
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """
         Logs in using Client-Initiated Backchannel Authentication.
@@ -1949,7 +1951,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def backchannel_authentication(
         self,
         options: dict[str, Any],
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """
         Performs backchannel authentication with Auth0.
@@ -2018,7 +2020,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def initiate_backchannel_authentication(
             self,
             options: dict[str, Any],
-            store_options: Optional[dict[str, Any]] = None
+            store_options: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """
         Start backchannel authentication with Auth0.
@@ -2154,7 +2156,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def backchannel_authentication_grant(
         self,
         auth_req_id: str,
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """
         Retrieves a token by exchanging an auth_req_id.
@@ -2245,7 +2247,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def start_link_user(
         self,
         options,
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ):
         """
         Starts the user linking process, and returns a URL to redirect the user-agent to.
@@ -2319,7 +2321,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def complete_link_user(
         self,
         url: str,
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """
         Completes the user linking process.
@@ -2345,7 +2347,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def start_unlink_user(
         self,
         options,
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ):
         """
         Starts the user unlinking process, and returns a URL to redirect the user-agent to.
@@ -2416,7 +2418,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def complete_unlink_user(
         self,
         url: str,
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """
         Completes the user unlinking process.
@@ -2445,9 +2447,9 @@ class ServerClient(Generic[TStoreOptions]):
         id_token: str,
         code_verifier: str,
         state: str,
-        connection_scope: Optional[str] = None,
-        authorization_params: Optional[dict[str, Any]] = None,
-        domain: Optional[str] = None
+        connection_scope: str | None = None,
+        authorization_params: dict[str, Any] | None = None,
+        domain: str | None = None
     ) -> str:
         """Build a URL for linking user accounts"""
         # Generate code challenge from verifier
@@ -2490,8 +2492,8 @@ class ServerClient(Generic[TStoreOptions]):
         id_token: str,
         code_verifier: str,
         state: str,
-        authorization_params: Optional[dict[str, Any]] = None,
-        domain: Optional[str] = None
+        authorization_params: dict[str, Any] | None = None,
+        domain: str | None = None
     ) -> str:
         """Build a URL for unlinking user accounts"""
         # Generate code challenge from verifier
@@ -2532,7 +2534,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def get_access_token_for_connection(
         self,
         options: dict[str, Any],
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> str:
         """
         Retrieves an access token for a connection.
@@ -2850,18 +2852,18 @@ class ServerClient(Generic[TStoreOptions]):
 
     async def list_connected_accounts(
         self,
-        connection: Optional[str] = None,
-        from_param: Optional[str] = None,
-        take: Optional[int] = None,
+        connection: str | None = None,
+        from_param: str | None = None,
+        take: int | None = None,
         store_options: dict = None
     ) -> ListConnectedAccountsResponse:
         """
         Retrieves a list of connected accounts for the authenticated user.
 
         Args:
-            connection (Optional[str], optional): Filter results to a specific connection. Defaults to None.
-            from_param (Optional[str], optional): A pagination token indicating where to start retrieving results, obtained from a prior request. Defaults to None.
-            take (Optional[int], optional): The maximum number of connections to retrieve. Defaults to None.
+            connection (str | None, optional): Filter results to a specific connection. Defaults to None.
+            from_param (str | None, optional): A pagination token indicating where to start retrieving results, obtained from a prior request. Defaults to None.
+            take (int | None, optional): The maximum number of connections to retrieve. Defaults to None.
             store_options: Optional options used to pass to the Transaction and State Store.
 
         Returns:
@@ -2913,16 +2915,16 @@ class ServerClient(Generic[TStoreOptions]):
 
     async def list_connected_account_connections(
         self,
-        from_param: Optional[str] = None,
-        take: Optional[int] = None,
+        from_param: str | None = None,
+        take: int | None = None,
         store_options: dict = None
     ) -> ListConnectedAccountConnectionsResponse:
         """
         Retrieves a list of available connections that can be used connected accounts for the authenticated user.
 
         Args:
-            from_param (Optional[str], optional): A pagination token indicating where to start retrieving results, obtained from a prior request. Defaults to None.
-            take (Optional[int], optional): The maximum number of connections to retrieve. Defaults to None.
+            from_param (str | None, optional): A pagination token indicating where to start retrieving results, obtained from a prior request. Defaults to None.
+            take (int | None, optional): The maximum number of connections to retrieve. Defaults to None.
             store_options: Optional options used to pass to the Transaction and State Store.
 
         Returns:
@@ -2952,7 +2954,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def custom_token_exchange(
         self,
         options: CustomTokenExchangeOptions,
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> TokenExchangeResponse:
         """
         Exchanges a custom token for Auth0 tokens using RFC 8693.
@@ -3134,7 +3136,7 @@ class ServerClient(Generic[TStoreOptions]):
     async def login_with_custom_token_exchange(
         self,
         options: LoginWithCustomTokenExchangeOptions,
-        store_options: Optional[dict[str, Any]] = None
+        store_options: dict[str, Any] | None = None
     ) -> LoginWithCustomTokenExchangeResult:
         """
         Performs token exchange and establishes a user session.
@@ -3290,7 +3292,7 @@ class ServerClient(Generic[TStoreOptions]):
     # Impersonation via Session Transfer, built on Custom Token Exchange.
     # ============================================================================
 
-    async def _is_id_token_usable(self, token: str, store_options: Optional[dict[str, Any]]) -> bool:
+    async def _is_id_token_usable(self, token: str, store_options: dict[str, Any] | None) -> bool:
         """
         Verifies the agent session's ID token (signature + expiry) before using it as an actor.
 
@@ -3313,9 +3315,9 @@ class ServerClient(Generic[TStoreOptions]):
 
     async def _resolve_actor_token(
         self,
-        actor_token: Optional[str],
-        actor_token_type: Optional[str],
-        store_options: Optional[dict[str, Any]]
+        actor_token: str | None,
+        actor_token_type: str | None,
+        store_options: dict[str, Any] | None
     ) -> tuple[str, str]:
         """
         Resolves the (actor_token, actor_token_type) pair for a session transfer request.
@@ -3379,11 +3381,11 @@ class ServerClient(Generic[TStoreOptions]):
         self,
         subject_token: str,
         subject_token_type: str,
-        actor_token: Optional[str] = None,
-        actor_token_type: Optional[str] = None,
-        scope: Optional[str] = None,
-        organization: Optional[str] = None,
-        store_options: Optional[dict[str, Any]] = None
+        actor_token: str | None = None,
+        actor_token_type: str | None = None,
+        scope: str | None = None,
+        organization: str | None = None,
+        store_options: dict[str, Any] | None = None
     ) -> SessionTransferTokenResult:
         """
         Requests a Session Transfer Token (STT) for impersonation via session transfer.
@@ -3466,7 +3468,7 @@ class ServerClient(Generic[TStoreOptions]):
         self,
         target_login_url: str,
         result: SessionTransferTokenResult,
-        organization: Optional[str] = None
+        organization: str | None = None
     ) -> str:
         """
         Builds the redirect URL that hands the STT to the target app's login URL.
@@ -3518,13 +3520,13 @@ class ServerClient(Generic[TStoreOptions]):
 
     async def passkey_signup_challenge(
         self,
-        user_profile: Optional[PasskeyUserProfile] = None,
-        connection: Optional[str] = None,
-        organization: Optional[str] = None,
-        user_metadata: Optional[dict[str, Any]] = None,
-        store_options: Optional[dict[str, Any]] = None,
-        delivery_method: Optional[PasskeyDeliveryMethod] = None,
-        client_ip: Optional[str] = None,
+        user_profile: PasskeyUserProfile | None = None,
+        connection: str | None = None,
+        organization: str | None = None,
+        user_metadata: dict[str, Any] | None = None,
+        store_options: dict[str, Any] | None = None,
+        delivery_method: PasskeyDeliveryMethod | None = None,
+        client_ip: str | None = None,
     ) -> PasskeySignupChallengeResponse:
         """
         Step 1 of 2: Initiate a passkey signup challenge (POST /passkey/register).
@@ -3612,11 +3614,11 @@ class ServerClient(Generic[TStoreOptions]):
 
     async def passkey_login_challenge(
         self,
-        username: Optional[str] = None,
-        connection: Optional[str] = None,
-        organization: Optional[str] = None,
-        store_options: Optional[dict[str, Any]] = None,
-        client_ip: Optional[str] = None,
+        username: str | None = None,
+        connection: str | None = None,
+        organization: str | None = None,
+        store_options: dict[str, Any] | None = None,
+        client_ip: str | None = None,
     ) -> PasskeyLoginChallengeResponse:
         """
         Step 1 of 2: Initiate a passkey login challenge (POST /passkey/challenge).
@@ -3722,14 +3724,14 @@ class ServerClient(Generic[TStoreOptions]):
         self,
         auth_session: str,
         authn_response: PasskeyAuthResponse,
-        store_options: Optional[dict[str, Any]] = None,
-        connection: Optional[str] = None,
-        organization: Optional[str] = None,
-        scope: Optional[str] = None,
-        audience: Optional[str] = None,
+        store_options: dict[str, Any] | None = None,
+        connection: str | None = None,
+        organization: str | None = None,
+        scope: str | None = None,
+        audience: str | None = None,
         dpop_key: Optional["jwk.JWK"] = None,
-        verification: Optional[dict[str, Optional[str]]] = None,
-        client_ip: Optional[str] = None,
+        verification: dict[str, str | None] | None = None,
+        client_ip: str | None = None,
     ) -> PasskeyLoginResult:
         """
         Completes passkey authentication by exchanging the WebAuthn assertion
@@ -3999,7 +4001,7 @@ class ServerClient(Generic[TStoreOptions]):
     # ============================================================================
 
     async def _is_federated_domain(
-        self, email_domain: str, store_options: Optional[dict[str, Any]] = None
+        self, email_domain: str, store_options: dict[str, Any] | None = None
     ) -> bool:
         """
         Resolve whether an email domain is Auth0-managed for enterprise SSO.
@@ -4063,8 +4065,8 @@ class ServerClient(Generic[TStoreOptions]):
     async def start_enterprise_login(
         self,
         options: StartEnterpriseLoginOptions,
-        store_options: Optional[dict[str, Any]] = None,
-    ) -> Optional[str]:
+        store_options: dict[str, Any] | None = None,
+    ) -> str | None:
         """
         Begin an Enterprise Connect login from an email address.
 

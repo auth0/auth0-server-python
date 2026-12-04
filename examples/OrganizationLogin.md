@@ -141,8 +141,6 @@ Use `org_id` (not `org_name`) as a stable identifier in your own data store - or
 `auth0-server-python` is framework-agnostic - it reads and writes only through the `request` / `response` objects you pass via `store_options`. The handlers below are plain `async` functions. Wire them into whatever framework you use. They model a multi-org app that resolves the current org from the subdomain and gates the dashboard on membership:
 
 ```python
-from typing import Optional
-
 from auth0_server_python.auth_server.server_client import ServerClient
 from auth0_server_python.auth_types import StartInteractiveLoginOptions
 from auth0_server_python.error import ApiError, MissingTransactionError, OrganizationTokenValidationError
@@ -163,7 +161,7 @@ SUBDOMAIN_TO_ORG: dict = {
 }
 
 
-def resolve_org(hostname: str) -> Optional[str]:
+def resolve_org(hostname: str) -> str | None:
     subdomain = hostname.split(".")[0]
     return SUBDOMAIN_TO_ORG.get(subdomain)
 

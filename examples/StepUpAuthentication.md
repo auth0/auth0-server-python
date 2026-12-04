@@ -37,11 +37,9 @@ authorization_url = await server_client.start_interactive_login(
 After the user returns, complete the login as usual, then read the claims from the session. When the multi-factor policy is satisfied, Auth0 sets `acr` to the requested policy URI and includes `mfa` in the `amr` array. Treat step-up as satisfied when **either** signal is present:
 
 ```python
-from typing import Optional
-
 MFA_ACR = "http://schemas.openid.net/pape/policies/2007/06/multi-factor"
 
-def mfa_completed(user: Optional[dict]) -> bool:
+def mfa_completed(user: dict | None) -> bool:
     if not user:
         return False
     return user.get("acr") == MFA_ACR or "mfa" in (user.get("amr") or [])
@@ -57,8 +55,6 @@ def mfa_completed(user: Optional[dict]) -> bool:
 `auth0-server-python` is framework-agnostic - it only reads and writes through the `request` / `response` objects you hand it via `store_options`. The handlers below are plain `async` functions. Wire them into whatever framework you use. They gate a **Transfer Funds** action: if the session has not completed MFA, they return the authorization URL for your app to redirect to, then resume the transfer when the user returns.
 
 ```python
-from typing import Optional
-
 from auth0_server_python.auth_server.server_client import ServerClient
 from auth0_server_python.auth_types import StartInteractiveLoginOptions
 
@@ -74,7 +70,7 @@ server_client = ServerClient(
 )
 
 
-def mfa_completed(user: Optional[dict]) -> bool:
+def mfa_completed(user: dict | None) -> bool:
     if not user:
         return False
     return user.get("acr") == MFA_ACR or "mfa" in (user.get("amr") or [])

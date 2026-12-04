@@ -1,5 +1,5 @@
-import asyncio
 import base64
+import inspect
 import json
 import ssl
 import time
@@ -12299,7 +12299,7 @@ def test_ec_allowed_methods_set():
 async def test_enterprise_connect_blocks_non_allowed_async_methods():
     client = _make_ec_client()
     for name, attr in vars(client).items():
-        if name.startswith("_") or not callable(attr) or not asyncio.iscoroutinefunction(attr):
+        if name.startswith("_") or not callable(attr) or not inspect.iscoroutinefunction(attr):
             continue
         with pytest.raises(EnterpriseConnectError) as exc:
             await attr()
@@ -12309,7 +12309,7 @@ async def test_enterprise_connect_blocks_non_allowed_async_methods():
 def test_enterprise_connect_blocks_non_allowed_sync_methods():
     client = _make_ec_client()
     for name, attr in vars(client).items():
-        if name.startswith("_") or not callable(attr) or asyncio.iscoroutinefunction(attr):
+        if name.startswith("_") or not callable(attr) or inspect.iscoroutinefunction(attr):
             continue
         with pytest.raises(EnterpriseConnectError) as exc:
             attr()
