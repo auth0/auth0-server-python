@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 import httpx
 import jwt
 from authlib.integrations.base_client.errors import OAuthError
+# authlib warns on this import because its httpx fallback is deprecated, so AsyncOAuth2Client will be replaced with direct token endpoint calls in future.
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from pydantic import ValidationError
 
