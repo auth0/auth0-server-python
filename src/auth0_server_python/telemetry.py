@@ -9,7 +9,6 @@ import base64
 import importlib.metadata
 import json
 import platform
-from typing import Optional
 
 
 class Telemetry:
@@ -17,7 +16,7 @@ class Telemetry:
 
     _PACKAGE_NAME = "auth0-server-python"
 
-    def __init__(self, name: str, version: str, env: Optional[dict[str, str]] = None):
+    def __init__(self, name: str, version: str, env: dict[str, str] | None = None):
         self.name = name
         self.version = version
         self.env = env if env is not None else {"python": platform.python_version()}

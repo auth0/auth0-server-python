@@ -58,7 +58,7 @@ Before working on a specific flow — interactive login, CIBA, passkeys, CTE, MF
 - Resolve the domain through `await self._resolve_current_domain(store_options)` and thread `store_options` through every new public flow method — reading `self._domain` breaks MCD deployments and cookie-backed stores.
 - Issue HTTP through `self._get_http_client()` so the `Auth0-Client` telemetry header is attached. When adding a **new outbound request path to Auth0**, route it through the existing `src/auth0_server_python/telemetry.py` mechanism rather than constructing a client or headers by hand.
 - Attach credentials with `BearerAuth` / `DPoPAuth` from `auth_schemes/`, not by setting `Authorization` inline.
-- Keep `Optional[X]` / `Union[...]` typing and `target-version = "py39"`-compatible syntax — the 3.9 CI leg fails on 3.10+ constructs.
+- Use `X | None` / `X | Y` typing and keep to `target-version = "py310"`-compatible syntax. The 3.10 CI leg fails on 3.11+ constructs, and ruff's `UP` rules flag `Optional[X]` / `Union[...]`.
 - Update `README.md` and the matching `examples/*.md` guide in the same PR when changing the public API, configuration options, or supported integration patterns.
 - Put new code snippets in the matching `examples/*.md` guide and link to it from `README.md` — don't add another code block to `README.md`.
 - Keep `.version` and `pyproject.toml`'s `version` in sync when either is touched.
@@ -136,7 +136,7 @@ See [references/git-workflow.md](references/git-workflow.md) for branch naming, 
 
 ## Common Pitfalls
 
-The three that bite most often: the **Python 3.9 floor** (no `X | None`), **`ruff format` is not a CI gate** so don't reformat the tree, and a **missing `@pytest.mark.asyncio`** skips an async test with a warning instead of running it.
+The three that bite most often: the **Python 3.10 floor** (use `X | None`, no 3.11+ features), **`ruff format` is not a CI gate** so don't reformat the tree, and a **missing `@pytest.mark.asyncio`** skips an async test with a warning instead of running it.
 
 See [references/pitfalls.md](references/pitfalls.md) for all eight, including the MCD domain-resolver trap, the `store_options` threading requirement, and the `Literal`-vs-`str` typing rule. Read it when a change touches HTTP, domains, or type annotations.
 

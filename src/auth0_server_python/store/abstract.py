@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, Generic, Optional, TypeVar
+from typing import Any, Generic, TypeVar
 
 from auth0_server_python.encryption import decrypt, encrypt
 
@@ -21,7 +21,7 @@ class AbstractDataStore(Generic[T], ABC):
         self._options = options
 
     @abstractmethod
-    async def set(self, identifier: str, state: T, remove_if_expires: bool = False, options: Optional[dict[str, Any]] = None) -> None:
+    async def set(self, identifier: str, state: T, remove_if_expires: bool = False, options: dict[str, Any] | None = None) -> None:
         """
         Store data with the given identifier.
 
@@ -34,7 +34,7 @@ class AbstractDataStore(Generic[T], ABC):
         pass
 
     @abstractmethod
-    async def get(self, identifier: str, options: Optional[dict[str, Any]] = None) -> Optional[T]:
+    async def get(self, identifier: str, options: dict[str, Any] | None = None) -> T | None:
         """
         Retrieve data by identifier.
 
@@ -48,7 +48,7 @@ class AbstractDataStore(Generic[T], ABC):
         pass
 
     @abstractmethod
-    async def delete(self, identifier: str, options: Optional[dict[str, Any]] = None) -> None:
+    async def delete(self, identifier: str, options: dict[str, Any] | None = None) -> None:
         """
         Delete data by identifier.
 
@@ -91,7 +91,7 @@ class StateStore(AbstractDataStore[dict[str, Any]]):
     Extends AbstractDataStore with logout token functionality.
     """
 
-    async def delete_by_logout_token(self, claims: dict[str, Any], options: Optional[dict[str, Any]] = None) -> None:
+    async def delete_by_logout_token(self, claims: dict[str, Any], options: dict[str, Any] | None = None) -> None:
         """
         Delete sessions based on logout token claims.
 
