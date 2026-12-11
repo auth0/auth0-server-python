@@ -1,19 +1,35 @@
+import asyncio
 import base64
 import json
+import ssl
 import time
 import unicodedata
+import warnings
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
+import jwt
 import pytest
+from authlib.integrations.httpx_client import AsyncOAuth2Client
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwcrypto import jwk
+from pydantic import ValidationError
 
 from auth0_server_python.auth_schemes.dpop_auth import DPoPAuth
+from auth0_server_python.auth_server.anonymous import ANON_IDENTIFIER, AnonymousClient
 from auth0_server_python.auth_server.mfa_client import MfaClient
 from auth0_server_python.auth_server.my_account_client import MyAccountClient
-from auth0_server_python.auth_server.server_client import ServerClient
+from auth0_server_python.auth_server.server_client import (
+    _EC_ALLOWED_METHODS,
+    INTERNAL_AUTHORIZE_PARAMS,
+    ServerClient,
+    is_federated_domain,
+)
 from auth0_server_python.auth_types import (
+    AnonymousSessionContext,
+    AnonymousTokenSetEntry,
     CompleteConnectAccountRequest,
     ConnectAccountOptions,
     ConnectAccountRequest,
@@ -32,8 +48,10 @@ from auth0_server_python.auth_types import (
     PasskeyLoginChallengeResponse,
     PasskeyLoginResult,
     PasskeySignupChallengeResponse,
+    PasskeyTokenResponse,
     PasskeyUserProfile,
     SessionTransferTokenResult,
+    StartEnterpriseLoginOptions,
     StartInteractiveLoginOptions,
     StateData,
     TransactionData,
@@ -50,6 +68,8 @@ from auth0_server_python.error import (
     CustomTokenExchangeError,
     CustomTokenExchangeErrorCode,
     DomainResolverError,
+    EnterpriseConnectError,
+    EnterpriseConnectErrorCode,
     InvalidArgumentError,
     IssuerValidationError,
     MfaRequiredError,
@@ -62,6 +82,7 @@ from auth0_server_python.error import (
     SessionExpiredError,
     StartLinkUserError,
 )
+from auth0_server_python.tests.store_fakes import OneSlotStore
 from auth0_server_python.utils import PKCE, State
 
 
@@ -77,6 +98,31 @@ async def test_init_no_secret_raises():
             client_secret="client_secret",
         )
     assert "secret" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_mfa_token_ttl_propagates_to_mfa_client():
+    """A custom mfa_token_ttl reaches the internal MfaClient, overriding the default."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        secret="some-secret",
+        mfa_token_ttl=900,
+    )
+    assert client._mfa_client._mfa_token_ttl == 900
+
+
+@pytest.mark.asyncio
+async def test_mfa_token_ttl_non_positive_rejected():
+    with pytest.raises(ConfigurationError):
+        ServerClient(
+            domain="auth0.local",
+            client_id="<client_id>",
+            client_secret="<client_secret>",
+            secret="some-secret",
+            mfa_token_ttl=-1,
+        )
 
 
 @pytest.mark.asyncio
@@ -136,6 +182,313 @@ async def test_start_interactive_login_builds_auth_url(mocker):
     assert url == "https://auth0.local/authorize?client_id=<client_id>&redirect_uri=/test_redirect_uri"
     mock_transaction_store.set.assert_awaited()
     mock_oauth.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_forwards_experiment_center_params(mocker):
+    """Experiment Center override params passed per call reach the /authorize request."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="some-secret",
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    mock_oauth = mocker.patch.object(
+        client._oauth,
+        "create_authorization_url",
+        return_value=("https://auth0.local/authorize", "some_state"),
+    )
+
+    await client.start_interactive_login(
+        StartInteractiveLoginOptions(
+            authorization_params={
+                "experiment_id": "exp_123",
+                "variation_id": "var_456",
+                "segment_id": "seg_789",
+            }
+        )
+    )
+
+    # EC params are not in INTERNAL_AUTHORIZE_PARAMS, so they flow through to /authorize.
+    forwarded = mock_oauth.call_args.kwargs
+    assert forwarded["experiment_id"] == "exp_123"
+    assert forwarded["variation_id"] == "var_456"
+    assert forwarded["segment_id"] == "seg_789"
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_omits_unset_experiment_center_params(mocker):
+    """An Experiment Center param that is not passed never reaches the /authorize request."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="some-secret",
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    mock_oauth = mocker.patch.object(
+        client._oauth,
+        "create_authorization_url",
+        return_value=("https://auth0.local/authorize", "some_state"),
+    )
+
+    await client.start_interactive_login(
+        StartInteractiveLoginOptions(
+            authorization_params={
+                "experiment_id": "exp_123",
+                "variation_id": "var_456",
+            }
+        )
+    )
+
+    # segment_id was not passed, so it must not be forwarded to /authorize.
+    forwarded = mock_oauth.call_args.kwargs
+    assert forwarded["experiment_id"] == "exp_123"
+    assert forwarded["variation_id"] == "var_456"
+    assert "segment_id" not in forwarded
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_forwards_experiment_center_params_via_par(mocker):
+    """On the PAR branch, Experiment Center override params are posted in the PAR request body."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_secret="my_secret",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="some-secret",
+        pushed_authorization_requests=True,
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "issuer": "https://auth0.local/",
+            "authorization_endpoint": "https://auth0.local/authorize",
+            "pushed_authorization_request_endpoint": "https://auth0.local/oauth/par",
+        },
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    par_response = AsyncMock()
+    par_response.status_code = 201
+    par_response.json = MagicMock(return_value={"request_uri": "urn:req:abc", "expires_in": 60})
+    mock_post.return_value = par_response
+
+    await client.start_interactive_login(
+        StartInteractiveLoginOptions(
+            authorization_params={
+                "experiment_id": "exp_123",
+                "variation_id": "var_456",
+                "segment_id": "seg_789",
+            }
+        )
+    )
+
+    # EC params are not in INTERNAL_AUTHORIZE_PARAMS, so they flow through to the PAR body.
+    posted = mock_post.call_args[1]["data"]
+    assert posted["experiment_id"] == "exp_123"
+    assert posted["variation_id"] == "var_456"
+    assert posted["segment_id"] == "seg_789"
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_experiment_center_params_appear_in_url(mocker):
+    """The EC override params show up in the query string of the built authorization URL."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="some-secret",
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    # No builder mock here, so authlib builds the real URL and we can check the query string.
+
+    url = await client.start_interactive_login(
+        StartInteractiveLoginOptions(
+            authorization_params={
+                "experiment_id": "exp_123",
+                "variation_id": "var_456",
+                "segment_id": "seg_789",
+            }
+        )
+    )
+
+    query = parse_qs(urlparse(url).query)
+    assert query["experiment_id"] == ["exp_123"]
+    assert query["variation_id"] == ["var_456"]
+    assert query["segment_id"] == ["seg_789"]
+
+
+@pytest.mark.asyncio
+async def test_par_request_uses_private_key_jwt_assertion(mocker):
+    """The pushed authorization request posts a client assertion when a signing key is set."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_assertion_signing_key=_generate_rsa_private_key_pem(),
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="some-secret",
+        pushed_authorization_requests=True,
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "issuer": "https://auth0.local/",
+            "authorization_endpoint": "https://auth0.local/authorize",
+            "pushed_authorization_request_endpoint": "https://auth0.local/oauth/par",
+        },
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    par_response = AsyncMock()
+    par_response.status_code = 201
+    par_response.json = MagicMock(return_value={"request_uri": "urn:req:abc", "expires_in": 60})
+    mock_post.return_value = par_response
+
+    await client.start_interactive_login()
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["auth"] is None
+    assert kwargs["data"]["client_assertion_type"] == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    assert len(kwargs["data"]["client_assertion"].split(".")) == 3
+
+
+@pytest.mark.asyncio
+async def test_par_request_includes_response_type(mocker):
+    """The SDK supplies response_type=code on the PAR post; callers do not pass it."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_secret="my_secret",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="some-secret",
+        pushed_authorization_requests=True,
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "issuer": "https://auth0.local/",
+            "authorization_endpoint": "https://auth0.local/authorize",
+            "pushed_authorization_request_endpoint": "https://auth0.local/oauth/par",
+        },
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    par_response = AsyncMock()
+    par_response.status_code = 201
+    par_response.json = MagicMock(return_value={"request_uri": "urn:req:abc", "expires_in": 60})
+    mock_post.return_value = par_response
+
+    final_url = await client.start_interactive_login()
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["data"]["response_type"] == "code"
+    assert "response_type=code" in final_url
+
+
+@pytest.mark.asyncio
+async def test_par_request_caller_cannot_inject_client_assertion(mocker):
+    """A caller-supplied client_assertion in authorization_params never reaches the PAR body."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_secret="my_secret",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="some-secret",
+        pushed_authorization_requests=True,
+        authorization_params={"redirect_uri": "/test_redirect_uri", "response_type": "code"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "issuer": "https://auth0.local/",
+            "authorization_endpoint": "https://auth0.local/authorize",
+            "pushed_authorization_request_endpoint": "https://auth0.local/oauth/par",
+        },
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    par_response = AsyncMock()
+    par_response.status_code = 201
+    par_response.json = MagicMock(return_value={"request_uri": "urn:req:abc", "expires_in": 60})
+    mock_post.return_value = par_response
+
+    await client.start_interactive_login(
+        options=StartInteractiveLoginOptions(
+            authorization_params={"client_assertion": "attacker", "client_assertion_type": "attacker-type"}
+        )
+    )
+
+    posted = mock_post.call_args[1]["data"]
+    assert "client_assertion" not in posted
+    assert "client_assertion_type" not in posted
+
+
+@pytest.mark.asyncio
+async def test_par_request_uses_mtls_alias_endpoint(mocker):
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ssl.create_default_context(),
+        secret="<secret>",
+        pushed_authorization_requests=True,
+        authorization_params={"redirect_uri": "https://app/cb"},
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+    )
+    mtls_metadata = {
+        "issuer": "https://auth0.local/",
+        "authorization_endpoint": "https://auth0.local/authorize",
+        "pushed_authorization_request_endpoint": "https://auth0.local/oauth/par",
+        "mtls_endpoint_aliases": {
+            "pushed_authorization_request_endpoint": "https://mtls.auth0.local/oauth/par",
+        },
+    }
+    mocker.patch.object(client, "_get_oidc_metadata_cached", AsyncMock(return_value=mtls_metadata))
+    mocker.patch.object(client._oauth, "metadata", mtls_metadata)
+
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    par_response = AsyncMock()
+    par_response.status_code = 201
+    par_response.json = MagicMock(return_value={"request_uri": "urn:req:abc", "expires_in": 60})
+    mock_post.return_value = par_response
+
+    await client.start_interactive_login()
+
+    called_url = mock_post.call_args[0][0]
+    assert called_url == "https://mtls.auth0.local/oauth/par"
+    assert "client_secret" not in mock_post.call_args.kwargs["data"]
+
 
 @pytest.mark.asyncio
 async def test_complete_interactive_login_no_transaction():
@@ -1185,6 +1538,36 @@ async def test_get_access_token_for_connection_no_refresh():
 
 
 @pytest.mark.asyncio
+async def test_get_token_for_connection_uses_private_key_jwt_assertion(mocker):
+    """The connection token request posts a client assertion when a signing key is set."""
+    private_key = _generate_rsa_private_key_pem()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_assertion_signing_key=private_key,
+        secret="some-secret",
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"token_endpoint": "https://auth0.local/token", "issuer": "https://auth0.local/"},
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    resp = AsyncMock()
+    resp.status_code = 200
+    resp.headers.get.return_value = "application/json"
+    resp.json = MagicMock(return_value={"access_token": "conn_at", "expires_in": 3600, "scope": "read"})
+    mock_post.return_value = resp
+
+    await client.get_token_for_connection({"connection": "google-oauth2", "refresh_token": "rt_abc"})
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["auth"] is None
+    assert kwargs["data"]["client_assertion_type"] == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    assert len(kwargs["data"]["client_assertion"].split(".")) == 3
+
+
+@pytest.mark.asyncio
 async def test_get_access_token_for_connection_domain_mismatch():
     """Test that get_access_token_for_connection raises error on domain mismatch."""
     session_data = StateData(
@@ -1925,6 +2308,82 @@ async def test_backchannel_auth_rar(mocker):
     assert result["authorization_details"][0]["type"] == "accepted"
     assert mock_post.await_count == 2
 
+
+@pytest.mark.asyncio
+async def test_backchannel_auth_uses_private_key_jwt_assertion(mocker):
+    """Both CIBA requests (bc-authorize and the token grant) post a client assertion."""
+    private_key = _generate_rsa_private_key_pem()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_assertion_signing_key=private_key,
+        secret="some-secret",
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "issuer": "https://auth0.local/",
+            "backchannel_authentication_endpoint": "https://auth0.local/bc-authorize",
+            "token_endpoint": "https://auth0.local/token",
+        },
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    init_response = AsyncMock()
+    init_response.status_code = 200
+    init_response.json = MagicMock(return_value={"auth_req_id": "req_123", "interval": 0.1, "expires_in": 60})
+    grant_response = AsyncMock()
+    grant_response.status_code = 200
+    grant_response.json = MagicMock(return_value={"access_token": "ciba_at", "expires_in": 60})
+    mock_post.side_effect = [init_response, grant_response]
+
+    await client.backchannel_authentication({"login_hint": {"sub": "<sub>"}})
+
+    assert mock_post.await_count == 2
+    for call in mock_post.call_args_list:
+        data = call.kwargs["data"]
+        assert call.kwargs["auth"] is None
+        assert data["client_assertion_type"] == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+        assert len(data["client_assertion"].split(".")) == 3
+
+
+@pytest.mark.asyncio
+async def test_backchannel_auth_caller_cannot_inject_client_assertion(mocker):
+    """A caller-supplied client_assertion in authorization_params never reaches the bc-authorize body."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_secret="my_secret",
+        secret="some-secret",
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "issuer": "https://auth0.local/",
+            "backchannel_authentication_endpoint": "https://auth0.local/bc-authorize",
+            "token_endpoint": "https://auth0.local/token",
+        },
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    init_response = AsyncMock()
+    init_response.status_code = 200
+    init_response.json = MagicMock(return_value={"auth_req_id": "req_123", "interval": 0.1, "expires_in": 60})
+    grant_response = AsyncMock()
+    grant_response.status_code = 200
+    grant_response.json = MagicMock(return_value={"access_token": "ciba_at", "expires_in": 60})
+    mock_post.side_effect = [init_response, grant_response]
+
+    await client.backchannel_authentication({
+        "login_hint": {"sub": "<sub>"},
+        "authorization_params": {"client_assertion": "attacker", "client_assertion_type": "attacker-type"},
+    })
+
+    bc_authorize_body = mock_post.call_args_list[0].kwargs["data"]
+    assert "client_assertion" not in bc_authorize_body
+    assert "client_assertion_type" not in bc_authorize_body
+
+
 @pytest.mark.asyncio
 async def test_backchannel_auth_token_exchange_failed(mocker):
     client = ServerClient(
@@ -2172,6 +2631,34 @@ async def test_backchannel_authentication_grant_json_decode_error(mocker):
     assert "Failed to parse token response as JSON" in str(exc.value)
 
 @pytest.mark.asyncio
+async def test_backchannel_authentication_grant_uses_mtls_token_endpoint(mocker):
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ssl.create_default_context(),
+        secret="some-secret",
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "token_endpoint": "https://auth0.local/oauth/token",
+            "mtls_endpoint_aliases": {"token_endpoint": "https://mtls.auth0.local/oauth/token"},
+        },
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    mock_response = AsyncMock()
+    mock_response.status_code = 200
+    mock_response.json = MagicMock(return_value={"access_token": "at", "expires_in": 3600})
+    mock_post.return_value = mock_response
+
+    await client.backchannel_authentication_grant("auth_req_123")
+
+    assert mock_post.call_args[0][0] == "https://mtls.auth0.local/oauth/token"
+    assert "client_secret" not in mock_post.call_args.kwargs["data"]
+
+@pytest.mark.asyncio
 async def test_get_token_for_connection_success(mocker):
     client = ServerClient(
         domain="auth0.local",
@@ -2255,6 +2742,35 @@ async def test_get_token_for_connection_exchange_failed(mocker):
     assert "Failed to get token for connection: 400" in str(exc.value)
 
     mock_post.assert_awaited_once()
+
+@pytest.mark.asyncio
+async def test_get_token_for_connection_uses_mtls_token_endpoint(mocker):
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ssl.create_default_context(),
+        secret="some-secret",
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "token_endpoint": "https://auth0.local/oauth/token",
+            "mtls_endpoint_aliases": {"token_endpoint": "https://mtls.auth0.local/oauth/token"},
+        },
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    success_response = AsyncMock()
+    success_response.status_code = 200
+    success_response.json = MagicMock(return_value={"access_token": "at", "expires_in": 3600})
+    success_response.headers = {}
+    mock_post.return_value = success_response
+
+    await client.get_token_for_connection({"connection": "github", "refresh_token": "rt"})
+
+    assert mock_post.call_args[0][0] == "https://mtls.auth0.local/oauth/token"
+    assert "client_secret" not in mock_post.call_args.kwargs["data"]
 
 @pytest.mark.asyncio
 async def test_get_token_by_refresh_token_success(mocker):
@@ -2368,6 +2884,307 @@ async def test_get_token_by_refresh_token_mfa_required_raises_api_error_with_raw
     assert exc.value.code == "mfa_required"
     assert exc.value.mfa_token == "raw_server_mfa_token"
     assert exc.value.mfa_requirements is None
+
+@pytest.mark.asyncio
+async def test_get_token_by_refresh_token_uses_mtls_token_endpoint(mocker):
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ssl.create_default_context(),
+        secret="some-secret",
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "token_endpoint": "https://auth0.local/oauth/token",
+            "mtls_endpoint_aliases": {"token_endpoint": "https://mtls.auth0.local/oauth/token"},
+        },
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    success_response = AsyncMock()
+    success_response.status_code = 200
+    success_response.json = MagicMock(return_value={"access_token": "at", "expires_in": 3600})
+    mock_post.return_value = success_response
+
+    await client.get_token_by_refresh_token({"refresh_token": "abc"})
+
+    assert mock_post.call_args[0][0] == "https://mtls.auth0.local/oauth/token"
+    assert "client_secret" not in mock_post.call_args.kwargs["data"]
+
+
+@pytest.mark.asyncio
+async def test_get_token_by_refresh_token_warns_when_token_not_cert_bound(mocker):
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ssl.create_default_context(),
+        secret="<secret>",
+    )
+    mocker.patch.object(
+        client, "_get_oidc_metadata_cached",
+        return_value={
+            "token_endpoint": "https://auth0.local/oauth/token",
+            "mtls_endpoint_aliases": {"token_endpoint": "https://mtls.auth0.local/oauth/token"},
+        },
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    response = AsyncMock()
+    response.status_code = 200
+    response.json = MagicMock(
+        return_value={
+            "access_token": jwt.encode({"sub": "user123"}, "s", algorithm="HS256"),
+            "expires_in": 3600,
+        }
+    )
+    mock_post.return_value = response
+    mock_logger = mocker.patch("auth0_server_python.auth_server.server_client.logger")
+
+    await client.get_token_by_refresh_token({"refresh_token": "abc"})
+
+    mock_logger.warning.assert_called_once()
+
+
+# =============================================================================
+# Private Key JWT (client assertion) Client Authentication
+# =============================================================================
+
+def _generate_rsa_private_key_pem() -> str:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+
+
+def _public_key_pem(private_key_pem: str) -> str:
+    private_key = serialization.load_pem_private_key(
+        private_key_pem.encode("ascii"), password=None
+    )
+    return private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("ascii")
+
+
+@pytest.mark.asyncio
+async def test_refresh_token_uses_client_secret_basic_auth(mocker):
+    """With client_secret configured, the refresh request authenticates via HTTP basic auth."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"token_endpoint": "https://auth0.local/token", "issuer": "https://auth0.local/"}
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    success_response = AsyncMock()
+    success_response.status_code = 200
+    success_response.json = MagicMock(return_value={"access_token": "at", "expires_in": 3600})
+    mock_post.return_value = success_response
+
+    await client.get_token_by_refresh_token({"refresh_token": "abc"})
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["auth"] == ("<client_id>", "<client_secret>")
+    assert "client_assertion" not in kwargs["data"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_token_uses_private_key_jwt_assertion(mocker):
+    """With a signing key configured, the refresh request posts a valid client assertion."""
+    private_key = _generate_rsa_private_key_pem()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_assertion_signing_key=private_key,
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"token_endpoint": "https://auth0.local/token", "issuer": "https://auth0.local/"}
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    success_response = AsyncMock()
+    success_response.status_code = 200
+    success_response.json = MagicMock(return_value={"access_token": "at", "expires_in": 3600})
+    mock_post.return_value = success_response
+
+    await client.get_token_by_refresh_token({"refresh_token": "abc"})
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["auth"] is None
+    assert kwargs["data"]["client_assertion_type"] == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+    assertion = kwargs["data"]["client_assertion"]
+    assert len(assertion.split(".")) == 3
+
+    claims = jwt.decode(
+        assertion,
+        _public_key_pem(private_key),
+        algorithms=["RS256"],
+        audience="https://auth0.local/",
+    )
+    assert claims["iss"] == "my_client"
+    assert claims["sub"] == "my_client"
+    assert claims["aud"] == "https://auth0.local/"
+    assert "iat" in claims
+    assert "nbf" in claims
+    assert "exp" in claims
+    assert "jti" in claims
+    assert claims["exp"] - claims["iat"] == 60
+
+
+@pytest.mark.asyncio
+async def test_client_assertion_signing_alg_override(mocker):
+    """The configured signing algorithm is used to mint the assertion."""
+    private_key = _generate_rsa_private_key_pem()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_assertion_signing_key=private_key,
+        client_assertion_signing_alg="RS384",
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"token_endpoint": "https://auth0.local/token", "issuer": "https://auth0.local/"}
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    success_response = AsyncMock()
+    success_response.status_code = 200
+    success_response.json = MagicMock(return_value={"access_token": "at", "expires_in": 3600})
+    mock_post.return_value = success_response
+
+    await client.get_token_by_refresh_token({"refresh_token": "abc"})
+
+    assertion = mock_post.call_args[1]["data"]["client_assertion"]
+    header = jwt.get_unverified_header(assertion)
+    assert header["alg"] == "RS384"
+
+
+@pytest.mark.asyncio
+async def test_refresh_token_no_client_auth_raises_configuration_error(mocker):
+    """With neither client_secret nor a signing key, a token request raises ConfigurationError."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"token_endpoint": "https://auth0.local/token", "issuer": "https://auth0.local/"}
+    )
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+
+    with pytest.raises(ConfigurationError):
+        await client.get_token_by_refresh_token({"refresh_token": "abc"})
+
+    mock_post.assert_not_awaited()
+
+
+def test_malformed_signing_key_raises_at_construction():
+    """A malformed PEM fails at construction, not on the first token request."""
+    with pytest.raises(ConfigurationError):
+        ServerClient(
+            domain="auth0.local",
+            client_id="my_client",
+            client_assertion_signing_key="-----BEGIN PRIVATE KEY-----\nnope\n-----END PRIVATE KEY-----",
+            secret="some-secret",
+        )
+
+
+def test_signing_key_algorithm_mismatch_raises_at_construction():
+    """A key that does not match the configured algorithm fails at construction."""
+    ec_key = ec.generate_private_key(ec.SECP256R1())
+    ec_pem = ec_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+
+    with pytest.raises(ConfigurationError):
+        ServerClient(
+            domain="auth0.local",
+            client_id="my_client",
+            client_assertion_signing_key=ec_pem,
+            client_assertion_signing_alg="RS256",
+            secret="some-secret",
+        )
+
+
+def test_unknown_signing_algorithm_raises_at_construction():
+    """An unsupported algorithm fails at construction."""
+    with pytest.raises(ConfigurationError):
+        ServerClient(
+            domain="auth0.local",
+            client_id="my_client",
+            client_assertion_signing_key=_generate_rsa_private_key_pem(),
+            client_assertion_signing_alg="NOPE999",
+            secret="some-secret",
+        )
+
+
+@pytest.mark.asyncio
+async def test_login_with_both_secret_and_key_sends_only_assertion(mocker):
+    """complete_interactive_login sends the assertion and no basic-auth header when both a secret and a signing key are set."""
+    private_key = _generate_rsa_private_key_pem()
+    mock_tx_store = AsyncMock()
+    mock_tx_store.get.return_value = TransactionData(
+        code_verifier="v",
+        redirect_uri="https://app/cb",
+        domain="auth0.local",
+    )
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_secret="<client_secret>",
+        client_assertion_signing_key=private_key,
+        state_store=AsyncMock(),
+        transaction_store=mock_tx_store,
+        secret="some-secret",
+    )
+
+    # The signing key must win, so the OAuth client holds no secret to add a basic-auth header.
+    assert client._oauth.client_secret is None
+
+    captured = {}
+
+    def handler(request):
+        captured["authorization"] = request.headers.get("authorization")
+        captured["body"] = request.content.decode()
+        return httpx.Response(200, json={
+            "access_token": "at", "token_type": "Bearer", "expires_in": 3600,
+            "userinfo": {"sub": "user123"},
+        })
+
+    # Back the real OAuth client with a mock transport, mirroring its auth config, to inspect the wire.
+    client._oauth = AsyncOAuth2Client(
+        client_id=client._oauth.client_id,
+        client_secret=client._oauth.client_secret,
+        transport=httpx.MockTransport(handler),
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"issuer": "https://auth0.local/", "token_endpoint": "https://auth0.local/oauth/token"},
+    )
+
+    await client.complete_interactive_login("https://app/cb?code=abc&state=xyz")
+
+    assert captured["authorization"] is None
+    assert "client_assertion=" in captured["body"]
+    assert "client_secret=" not in captured["body"]
 
 
 # =============================================================================
@@ -3483,6 +4300,98 @@ async def test_custom_token_exchange_forbidden_params_filtered(mocker):
     assert call_args[1]["data"]["allowed_param"] == "value"
 
 
+@pytest.mark.asyncio
+async def test_custom_token_exchange_uses_private_key_jwt_assertion(mocker):
+    """Custom token exchange authenticates with a client assertion when a signing key is set."""
+    private_key = _generate_rsa_private_key_pem()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_assertion_signing_key=private_key,
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"token_endpoint": "https://auth0.local/oauth/token", "issuer": "https://auth0.local/"}
+    )
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "access_token": "at",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token"
+    }
+    mock_response.headers.get.return_value = "application/json"
+    mock_httpx_client = AsyncMock()
+    mock_httpx_client.__aenter__.return_value = mock_httpx_client
+    mock_httpx_client.__aexit__.return_value = None
+    mock_httpx_client.post.return_value = mock_response
+    mocker.patch("httpx.AsyncClient", return_value=mock_httpx_client)
+
+    options = CustomTokenExchangeOptions(
+        subject_token="custom-token-123",
+        subject_token_type="urn:acme:mcp-token",
+        audience="https://api.example.com",
+    )
+    await client.custom_token_exchange(options)
+
+    call_args = mock_httpx_client.post.call_args
+    assert call_args[1]["auth"] is None
+    assert call_args[1]["data"]["client_assertion_type"] == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    assert len(call_args[1]["data"]["client_assertion"].split(".")) == 3
+
+
+@pytest.mark.asyncio
+async def test_custom_token_exchange_caller_cannot_inject_client_assertion(mocker):
+    """The denylist drops caller-supplied client_assertion params so they never reach the token endpoint."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"token_endpoint": "https://auth0.local/oauth/token", "issuer": "https://auth0.local/"}
+    )
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "access_token": "at",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token"
+    }
+    mock_response.headers.get.return_value = "application/json"
+    mock_httpx_client = AsyncMock()
+    mock_httpx_client.__aenter__.return_value = mock_httpx_client
+    mock_httpx_client.__aexit__.return_value = None
+    mock_httpx_client.post.return_value = mock_response
+    mocker.patch("httpx.AsyncClient", return_value=mock_httpx_client)
+
+    options = CustomTokenExchangeOptions(
+        subject_token="custom-token-123",
+        subject_token_type="urn:acme:mcp-token",
+        audience="https://api.example.com",
+        authorization_params={
+            "client_assertion": "attacker-supplied",
+            "client_assertion_type": "attacker-type",
+        },
+    )
+    await client.custom_token_exchange(options)
+
+    posted = mock_httpx_client.post.call_args[1]["data"]
+    assert "client_assertion" not in posted
+    assert "client_assertion_type" not in posted
+
+
 # Delegation Support
 
 
@@ -3685,6 +4594,47 @@ async def test_custom_token_exchange_act_dropped_on_issuer_mismatch(mocker):
     ))
 
     assert result.act is None
+
+@pytest.mark.asyncio
+async def test_custom_token_exchange_uses_mtls_token_endpoint(mocker):
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ssl.create_default_context(),
+        secret="some-secret",
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "token_endpoint": "https://auth0.local/oauth/token",
+            "mtls_endpoint_aliases": {"token_endpoint": "https://mtls.auth0.local/oauth/token"},
+        },
+    )
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "access_token": "at",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+    }
+    mock_response.headers.get.return_value = "application/json"
+    mock_httpx_client = AsyncMock()
+    mock_httpx_client.__aenter__.return_value = mock_httpx_client
+    mock_httpx_client.__aexit__.return_value = None
+    mock_httpx_client.post.return_value = mock_response
+    mocker.patch("httpx.AsyncClient", return_value=mock_httpx_client)
+
+    await client.custom_token_exchange(CustomTokenExchangeOptions(
+        subject_token="custom-token",
+        subject_token_type="urn:acme:token",
+        audience="https://api.example.com",
+    ))
+
+    assert mock_httpx_client.post.call_args[0][0] == "https://mtls.auth0.local/oauth/token"
+    assert "client_secret" not in mock_httpx_client.post.call_args.kwargs["data"]
 
 
 # =============================================================================
@@ -4228,6 +5178,51 @@ def test_build_session_transfer_redirect_rejects_blank_organization():
 
 
 @pytest.mark.asyncio
+async def test_request_session_transfer_token_forwards_organization_on_mint(mocker):
+    """A provided organization is forwarded onto the mint request."""
+    client, post_mock = _stt_client(mocker)
+
+    await client.request_session_transfer_token(
+        subject_token="subj", subject_token_type="urn:acme:sub", actor_token="a",
+        organization="org_abc123",
+    )
+
+    assert post_mock.post.call_args[1]["data"]["organization"] == "org_abc123"
+
+
+@pytest.mark.asyncio
+async def test_request_session_transfer_token_omits_organization_when_absent(mocker):
+    """No organization passed → the parameter is absent from the mint request, not empty."""
+    client, post_mock = _stt_client(mocker)
+
+    await client.request_session_transfer_token(
+        subject_token="subj", subject_token_type="urn:acme:sub", actor_token="a",
+    )
+
+    assert "organization" not in post_mock.post.call_args[1]["data"]
+
+
+@pytest.mark.asyncio
+async def test_request_session_transfer_token_rejects_blank_organization_before_refresh(mocker):
+    """A blank organization is rejected before the expired session is refreshed or persisted."""
+    client, post_mock = _stt_client(mocker)
+    client._state_store.get.return_value = {"id_token": "stale", "refresh_token": "rt"}
+    usable = mocker.patch.object(client, "_is_id_token_usable")
+    refresh = mocker.patch.object(client, "get_token_by_refresh_token")
+
+    with pytest.raises(InvalidArgumentError):
+        await client.request_session_transfer_token(
+            subject_token="subj", subject_token_type="urn:acme:sub",
+            organization="   ",
+        )
+
+    refresh.assert_not_called()
+    usable.assert_not_called()
+    client._state_store.set.assert_not_called()
+    post_mock.post.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_request_session_transfer_token_surfaces_server_issued_token_type(mocker):
     """A non-STT issued_token_type is surfaced verbatim, never fabricated as the STT URN."""
     client, _ = _stt_client(mocker, exchange_response={
@@ -4703,6 +5698,114 @@ async def test_complete_login_issuer_validation_success(mocker):
 
     assert result is not None
     assert "state_data" in result
+
+
+@pytest.mark.asyncio
+async def test_complete_login_sid_sourced_from_id_token_claim(mocker):
+    """
+    ID-token-only login must persist the session sid from the ID token's `sid`
+    claim (not a random value) so OIDC back-channel logout, which matches on
+    sid, can target the session.
+    """
+    mock_tx_store = AsyncMock()
+    mock_tx_store.get.return_value = TransactionData(
+        code_verifier="123",
+        domain="tenant.auth0.com",
+    )
+
+    mock_state_store = AsyncMock()
+
+    client = ServerClient(
+        domain="tenant.auth0.com",
+        client_id="test_client",
+        client_secret="test_secret",
+        transaction_store=mock_tx_store,
+        state_store=mock_state_store,
+        secret="test_secret_key_32_chars_long!!",
+    )
+
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"issuer": "https://tenant.auth0.com/", "token_endpoint": "https://tenant.auth0.com/token"}
+    )
+
+    mocker.patch.object(
+        client,
+        "_get_jwks_cached",
+        return_value={"keys": [{"kty": "RSA", "kid": "test-key"}]}
+    )
+
+    async_fetch_token = AsyncMock()
+    async_fetch_token.return_value = {
+        "access_token": "token123",
+        "id_token": "id_token_jwt"
+    }
+    mocker.patch.object(client._oauth, "fetch_token", async_fetch_token)
+
+    mocker.patch.object(
+        client,
+        "_verify_and_decode_jwt",
+        return_value={"sub": "user123", "iss": "https://tenant.auth0.com/", "sid": "SID-from-claim"}
+    )
+
+    result = await client.complete_interactive_login("http://localhost/callback?code=abc&state=xyz")
+
+    assert result["state_data"]["internal"]["sid"] == "SID-from-claim"
+
+
+@pytest.mark.asyncio
+async def test_complete_login_sid_falls_back_to_random_without_claim(mocker):
+    """
+    When the ID token carries no `sid`, a random one is generated so the session
+    is still persisted (back-channel logout simply cannot target it).
+    """
+    mock_tx_store = AsyncMock()
+    mock_tx_store.get.return_value = TransactionData(
+        code_verifier="123",
+        domain="tenant.auth0.com",
+    )
+
+    mock_state_store = AsyncMock()
+
+    client = ServerClient(
+        domain="tenant.auth0.com",
+        client_id="test_client",
+        client_secret="test_secret",
+        transaction_store=mock_tx_store,
+        state_store=mock_state_store,
+        secret="test_secret_key_32_chars_long!!",
+    )
+
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"issuer": "https://tenant.auth0.com/", "token_endpoint": "https://tenant.auth0.com/token"}
+    )
+
+    mocker.patch.object(
+        client,
+        "_get_jwks_cached",
+        return_value={"keys": [{"kty": "RSA", "kid": "test-key"}]}
+    )
+
+    async_fetch_token = AsyncMock()
+    async_fetch_token.return_value = {
+        "access_token": "token123",
+        "id_token": "id_token_jwt"
+    }
+    mocker.patch.object(client._oauth, "fetch_token", async_fetch_token)
+
+    mocker.patch.object(
+        client,
+        "_verify_and_decode_jwt",
+        return_value={"sub": "user123", "iss": "https://tenant.auth0.com/"}
+    )
+
+    result = await client.complete_interactive_login("http://localhost/callback?code=abc&state=xyz")
+
+    sid = result["state_data"]["internal"]["sid"]
+    assert sid and sid != "user123"
 
 
 @pytest.mark.asyncio
@@ -6882,7 +7985,10 @@ async def test_passkey_login_challenge_minimal_body(mocker):
 
 
 @pytest.mark.asyncio
-async def test_passkey_login_challenge_with_username(mocker):
+async def test_passkey_login_challenge_ignores_username(mocker):
+    """username is deprecated and never forwarded: Auth0 rejects it on the login
+    challenge (passkey login is discoverable/usernameless). Passing it emits a
+    DeprecationWarning and leaves the request body unchanged."""
     client = ServerClient(
         domain="auth0.local",
         client_id="test_client_id",
@@ -6897,11 +8003,12 @@ async def test_passkey_login_challenge_with_username(mocker):
     mock_response.json = MagicMock(return_value=_PASSKEY_LOGIN_CHALLENGE_RESPONSE)
     mock_post.return_value = mock_response
 
-    await client.passkey_login_challenge(username="jane@example.com")
+    with pytest.warns(DeprecationWarning):
+        await client.passkey_login_challenge(username="jane@example.com")
 
     args, kwargs = mock_post.call_args
     body = kwargs["json"]
-    assert body["username"] == "jane@example.com"
+    assert "username" not in body
 
 
 @pytest.mark.asyncio
@@ -7003,6 +8110,50 @@ async def test_signin_with_passkey_success(mocker):
     assert body["authn_response"]["rawId"] == "Y3JlZF9hYmMxMjM"
     assert body["authn_response"]["authenticatorAttachment"] == "platform"
     assert "raw_id" not in body["authn_response"]
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_uses_private_key_jwt_assertion(mocker):
+    """Passkey signin authenticates with a client assertion in the body when a signing key is set."""
+    private_key = _generate_rsa_private_key_pem()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="my_client",
+        client_assertion_signing_key=private_key,
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="test-secret-value",
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"token_endpoint": "https://auth0.local/oauth/token", "issuer": "https://auth0.local/"},
+    )
+    mocker.patch.object(client, "_get_jwks_cached", return_value={})
+    mocker.patch.object(client, "_verify_and_decode_jwt", return_value={
+        "sub": "auth0|user123", "iss": "https://auth0.local/"
+    })
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    mock_response = AsyncMock()
+    mock_response.status_code = 200
+    mock_response.json = MagicMock(return_value=_PASSKEY_TOKEN_RESPONSE)
+    mock_post.return_value = mock_response
+
+    await client.signin_with_passkey(auth_session="session_xyz", authn_response=_make_passkey_authn_response())
+
+    _, kwargs = mock_post.call_args
+    body = kwargs["json"]
+    assert "client_secret" not in body
+    assert body["client_assertion_type"] == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    assert len(body["client_assertion"].split(".")) == 3
+    claims = jwt.decode(
+        body["client_assertion"],
+        _public_key_pem(private_key),
+        algorithms=["RS256"],
+        audience="https://auth0.local/",
+    )
+    assert claims["iss"] == "my_client"
+    assert claims["sub"] == "my_client"
 
 
 @pytest.mark.asyncio
@@ -7311,6 +8462,41 @@ async def test_signin_with_passkey_dpop_attaches_proof_header(mocker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response_body",
+    [
+        {"error": "invalid_grant", "error_description": "Wrong code", "auth_session": "session_abc123"},
+        None,
+    ],
+    ids=["invalid_grant_with_nonce", "non_json_body_with_nonce"],
+)
+async def test_signin_with_passkey_dpop_nonce_header_not_retried_without_use_dpop_nonce(
+    mocker, response_body
+):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    rejected = AsyncMock()
+    rejected.status_code = 400
+    rejected.headers = {"DPoP-Nonce": "server-nonce-other"}
+    if response_body is None:
+        rejected.json = MagicMock(side_effect=json.JSONDecodeError("bad", "", 0))
+    else:
+        rejected.json = MagicMock(return_value=response_body)
+    mock_post.side_effect = [rejected]
+
+    dpop_key = jwk.JWK.generate(kty="EC", crv="P-256")
+    with pytest.raises(PasskeyError):
+        await client.signin_with_passkey(
+            auth_session="session_abc123",
+            authn_response=_make_passkey_authn_response(),
+            dpop_key=dpop_key,
+            verification={"email": "000000"},
+        )
+
+    assert mock_post.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_signin_with_passkey_dpop_nonce_retry(mocker):
     client = ServerClient(
         domain="auth0.local",
@@ -7360,6 +8546,267 @@ async def test_signin_with_passkey_dpop_nonce_retry(mocker):
     padding = 4 - len(payload_b64) % 4
     payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * padding))
     assert payload["nonce"] == "server-nonce-abc"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": "use_dpop_nonce"},
+        {"error": "invalid_dpop_proof"},
+        {"error": "use_dpop_nonce", "error_description": "DPoP nonce is too old"},
+    ],
+)
+def test_is_dpop_nonce_challenge_true(body):
+    response = MagicMock()
+    response.json.return_value = body
+
+    assert ServerClient._is_dpop_nonce_challenge(response) is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": "invalid_grant"},
+        {"error": "access_denied"},
+        {"error": "USE_DPOP_NONCE"},
+        {"error": " invalid_dpop_proof"},
+        {"error": None},
+        {"error": ["use_dpop_nonce"]},
+        {"error": {"use_dpop_nonce": True}},
+        {"error_description": "use_dpop_nonce"},
+        {},
+        ["use_dpop_nonce"],
+        "use_dpop_nonce",
+        None,
+    ],
+)
+def test_is_dpop_nonce_challenge_false(body):
+    response = MagicMock()
+    response.json.return_value = body
+
+    assert ServerClient._is_dpop_nonce_challenge(response) is False
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [ValueError("not json"), json.JSONDecodeError("bad", "", 0), UnicodeDecodeError("utf-8", b"", 0, 1, "bad")],
+)
+def test_is_dpop_nonce_challenge_false_for_non_json_body(exc):
+    response = MagicMock()
+    response.json.side_effect = exc
+
+    assert ServerClient._is_dpop_nonce_challenge(response) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [400, 401])
+@pytest.mark.parametrize("error", ["use_dpop_nonce", "invalid_dpop_proof"])
+async def test_signin_with_passkey_dpop_nonce_retried_once_with_fresh_proof(mocker, status_code, error):
+    """invalid_dpop_proof is what the server returns, with a nonce, for an expired proof."""
+    client = _make_passkey_signin_client(mocker)
+    _stub_passkey_token_verification(mocker, client)
+    calls = _record_passkey_posts(
+        mocker,
+        [
+            _passkey_response(status_code, {"error": error}, {"DPoP-Nonce": "server-nonce-abc"}),
+            _passkey_response(200, _PASSKEY_TOKEN_RESPONSE_DPOP),
+        ],
+    )
+
+    result = await client.signin_with_passkey(
+        auth_session="session_xyz",
+        authn_response=_make_passkey_authn_response(),
+        dpop_key=jwk.JWK.generate(kty="EC", crv="P-256"),
+    )
+
+    assert result.state_data["token_sets"][0]["access_token"] == "at_passkey_dpop_123"
+    assert len(calls) == 2
+    first, second = (_dpop_proof_claims(call["headers"]["DPoP"]) for call in calls)
+    assert "nonce" not in first
+    assert second["nonce"] == "server-nonce-abc"
+    assert first["jti"] != second["jti"]
+    assert calls[0]["json"] == calls[1]["json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "headers", "body", "with_dpop_key"),
+    [
+        (400, {}, {"error": "use_dpop_nonce"}, True),
+        (400, {}, {"error": "invalid_dpop_proof"}, True),
+        (400, {"DPoP-Nonce": ""}, {"error": "use_dpop_nonce"}, True),
+        (400, {"DPoP-Nonce": ""}, {"error": "invalid_dpop_proof"}, True),
+        (403, {"DPoP-Nonce": "n"}, {"error": "use_dpop_nonce"}, True),
+        (429, {"DPoP-Nonce": "n"}, {"error": "invalid_dpop_proof"}, True),
+        (500, {"DPoP-Nonce": "n"}, {"error": "invalid_dpop_proof"}, True),
+        (400, {"DPoP-Nonce": "n"}, {"error": "use_dpop_nonce"}, False),
+        (400, {"DPoP-Nonce": "n"}, {"error": "invalid_dpop_proof"}, False),
+        (400, {"DPoP-Nonce": "n"}, {"error": "invalid_grant"}, True),
+        (400, {"DPoP-Nonce": "n"}, {"error": "access_denied"}, True),
+    ],
+    ids=[
+        "nonce_error_without_header",
+        "invalid_proof_without_header",
+        "nonce_error_empty_header",
+        "invalid_proof_empty_header",
+        "nonce_error_403",
+        "invalid_proof_429",
+        "invalid_proof_500",
+        "nonce_error_without_dpop_key",
+        "invalid_proof_without_dpop_key",
+        "invalid_grant_with_header",
+        "access_denied_with_header",
+    ],
+)
+async def test_signin_with_passkey_dpop_nonce_not_retried(mocker, status_code, headers, body, with_dpop_key):
+    client = _make_passkey_signin_client(mocker)
+    calls = _record_passkey_posts(mocker, [_passkey_response(status_code, body, headers)])
+    dpop_key = jwk.JWK.generate(kty="EC", crv="P-256") if with_dpop_key else None
+
+    error = await _signin_expecting_error(client, dpop_key=dpop_key)
+
+    assert len(calls) == 1
+    assert error.status_code == status_code
+    assert error.code == body["error"]
+    if not with_dpop_key:
+        assert "DPoP" not in calls[0]["headers"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_code", ["use_dpop_nonce", "invalid_dpop_proof"])
+async def test_signin_with_passkey_dpop_nonce_retry_stops_after_one(mocker, error_code):
+    client = _make_passkey_signin_client(mocker)
+    calls = _record_passkey_posts(
+        mocker,
+        [
+            _passkey_response(400, {"error": error_code}, {"DPoP-Nonce": "nonce-1"}),
+            _passkey_response(400, {"error": error_code}, {"DPoP-Nonce": "nonce-2"}),
+        ],
+    )
+
+    error = await _signin_expecting_error(client, dpop_key=jwk.JWK.generate(kty="EC", crv="P-256"))
+
+    assert len(calls) == 2
+    assert error.code == error_code
+    assert error.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_dpop_nonce_retry_then_wrong_code_is_verification_retryable(mocker):
+    client = _make_passkey_signin_client(mocker)
+    calls = _record_passkey_posts(
+        mocker,
+        [
+            _passkey_response(400, {"error": "invalid_dpop_proof"}, {"DPoP-Nonce": "server-nonce-abc"}),
+            _passkey_response(
+                400,
+                {"error": "invalid_grant", "error_description": "Wrong code", "auth_session": "session_abc123"},
+            ),
+        ],
+    )
+
+    error = await _signin_expecting_error(
+        client, dpop_key=jwk.JWK.generate(kty="EC", crv="P-256"), verification={"email": "000000"}
+    )
+
+    assert len(calls) == 2
+    assert calls[1]["json"]["verification"] == {"email": "000000"}
+    assert error.code == "invalid_grant"
+    assert error.is_verification_retryable
+    assert error.auth_session == "session_abc123"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_code", ["use_dpop_nonce", "invalid_dpop_proof"])
+async def test_signin_with_passkey_dpop_nonce_retry_keeps_request_context(mocker, error_code):
+    client = _make_passkey_signin_client(mocker)
+    _stub_passkey_token_verification(mocker, client)
+    calls = _record_passkey_posts(
+        mocker,
+        [
+            _passkey_response(400, {"error": error_code}, {"DPoP-Nonce": "server-nonce-abc"}),
+            _passkey_response(200, _PASSKEY_TOKEN_RESPONSE_DPOP),
+        ],
+    )
+
+    await client.signin_with_passkey(
+        auth_session="session_xyz",
+        authn_response=_make_passkey_authn_response(),
+        dpop_key=jwk.JWK.generate(kty="EC", crv="P-256"),
+        verification={"email": "123456"},
+        client_ip="203.0.113.7",
+    )
+
+    assert len(calls) == 2
+    for call in calls:
+        assert call["headers"]["auth0-forwarded-for"] == "203.0.113.7"
+        assert call["json"]["verification"] == {"email": "123456"}
+        assert call["json"]["auth_session"] == "session_xyz"
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_wrong_code_with_reissued_nonce_is_not_replayed(mocker):
+    """The server can attach a reissued DPoP-Nonce to any response, including a wrong-code
+    invalid_grant. Replaying that request would spend another verification attempt."""
+    client = _make_passkey_signin_client(mocker)
+    calls = _record_passkey_posts(
+        mocker,
+        [
+            _passkey_response(
+                400,
+                {"error": "invalid_grant", "error_description": "Wrong code", "auth_session": "session_abc123"},
+                {"DPoP-Nonce": "reissued"},
+            )
+        ],
+    )
+
+    error = await _signin_expecting_error(
+        client, dpop_key=jwk.JWK.generate(kty="EC", crv="P-256"), verification={"email": "000000"}
+    )
+
+    assert len(calls) == 1
+    assert error.is_verification_retryable
+    assert error.auth_session == "session_abc123"
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_nonce_header_on_success_not_retried(mocker):
+    client = _make_passkey_signin_client(mocker)
+    _stub_passkey_token_verification(mocker, client)
+    calls = _record_passkey_posts(
+        mocker, [_passkey_response(200, _PASSKEY_TOKEN_RESPONSE_DPOP, {"DPoP-Nonce": "next-nonce"})]
+    )
+
+    result = await client.signin_with_passkey(
+        auth_session="session_xyz",
+        authn_response=_make_passkey_authn_response(),
+        dpop_key=jwk.JWK.generate(kty="EC", crv="P-256"),
+    )
+
+    assert len(calls) == 1
+    assert result.state_data["token_sets"][0]["access_token"] == "at_passkey_dpop_123"
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_rate_limited_after_dpop_nonce_retry(mocker):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    nonce_response = AsyncMock()
+    nonce_response.status_code = 400
+    nonce_response.headers = {"DPoP-Nonce": "server-nonce-abc"}
+    nonce_response.json = MagicMock(return_value={"error": "use_dpop_nonce"})
+    rate_limited = AsyncMock()
+    rate_limited.status_code = 429
+    rate_limited.headers = {"Retry-After": "30"}
+    rate_limited.json = MagicMock(return_value={"error": "access_denied", "error_description": "Too Many Requests"})
+    mock_post.side_effect = [nonce_response, rate_limited]
+
+    error = await _signin_expecting_error(client, dpop_key=jwk.JWK.generate(kty="EC", crv="P-256"))
+
+    assert mock_post.await_count == 2
+    assert error.code == "access_denied"
+    assert error.status_code == 429
+    assert error.retry_after == 30
 
 
 @pytest.mark.asyncio
@@ -8226,6 +9673,684 @@ async def test_signin_with_passkey_client_default_org_is_validated_against_id_to
     state_store.set.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_signin_with_passkey_rejects_dpop_under_mtls(mocker):
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ssl.create_default_context(),
+        secret="<secret>",
+    )
+    with pytest.raises(ConfigurationError):
+        await client.signin_with_passkey(
+            auth_session="sess",
+            authn_response=mocker.Mock(),
+            dpop_key=object(),
+        )
+
+
+# === Passkey identifier verification ===
+
+
+def _make_passkey_client():
+    return ServerClient(
+        domain="auth0.local",
+        client_id="test_client_id",
+        client_secret="test_client_secret",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        secret="test-secret-value",
+    )
+
+
+def _make_passkey_signin_client(mocker):
+    client = _make_passkey_client()
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"token_endpoint": "https://auth0.local/oauth/token", "issuer": "https://auth0.local/"},
+    )
+    return client
+
+
+def _mock_passkey_post(mocker, status_code, json_body=None):
+    """Patch the HTTP post. A json_body of None simulates a non-JSON response body."""
+    mock_post = mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock)
+    response = AsyncMock()
+    response.status_code = status_code
+    response.headers = {}
+    if json_body is None:
+        response.json = MagicMock(side_effect=json.JSONDecodeError("bad", "", 0))
+    else:
+        response.json = MagicMock(return_value=json_body)
+    mock_post.return_value = response
+    return mock_post
+
+
+async def _signin_expecting_error(client, **kwargs):
+    with pytest.raises(PasskeyError) as exc:
+        await client.signin_with_passkey(
+            auth_session="session_abc123",
+            authn_response=_make_passkey_authn_response(),
+            **kwargs,
+        )
+    return exc.value
+
+
+def _passkey_response(status_code, body, headers=None):
+    response = AsyncMock()
+    response.status_code = status_code
+    response.headers = headers or {}
+    response.json = MagicMock(return_value=body)
+    return response
+
+
+def _record_passkey_posts(mocker, responses):
+    """Patch the HTTP post and snapshot every call. The SDK reuses one headers dict across a
+    DPoP nonce retry, so inspecting call_args afterwards would show the retry's proof twice.
+    A call beyond the supplied responses raises IndexError, which fails the test."""
+    calls = []
+
+    async def _post(url, json=None, headers=None):
+        calls.append({"json": dict(json), "headers": dict(headers)})
+        return responses[len(calls) - 1]
+
+    mocker.patch("httpx.AsyncClient.post", new_callable=AsyncMock, side_effect=_post)
+    return calls
+
+
+def _stub_passkey_token_verification(mocker, client):
+    mocker.patch.object(client, "_get_jwks_cached", return_value={})
+    mocker.patch.object(
+        client,
+        "_verify_and_decode_jwt",
+        return_value={"sub": "auth0|user123", "iss": "https://auth0.local/"},
+    )
+
+
+def _dpop_proof_claims(proof):
+    payload_b64 = proof.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({}, None),
+        ({"verification_required": ["email"]}, ["email"]),
+        ({"verification_required": ["phone"]}, ["phone"]),
+        ({"verification_required": ["email", "phone"]}, ["email", "phone"]),
+    ],
+    ids=["absent", "email_only", "phone_only", "email_and_phone"],
+)
+async def test_passkey_signup_challenge_verification_required_states_parse(mocker, extra, expected):
+    client = _make_passkey_client()
+    _mock_passkey_post(mocker, 200, {**_PASSKEY_SIGNUP_CHALLENGE_RESPONSE, **extra})
+
+    result = await client.passkey_signup_challenge()
+
+    assert result.verification_required == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery_method", ["text", "voice"])
+async def test_passkey_signup_challenge_delivery_method_forwarded(mocker, delivery_method):
+    client = _make_passkey_client()
+    mock_post = _mock_passkey_post(mocker, 200, _PASSKEY_SIGNUP_CHALLENGE_RESPONSE)
+
+    await client.passkey_signup_challenge(delivery_method=delivery_method)
+
+    assert mock_post.call_args.kwargs["json"]["delivery_method"] == delivery_method
+
+
+@pytest.mark.parametrize(
+    "model, payload",
+    [
+        (PasskeySignupChallengeResponse, _PASSKEY_SIGNUP_CHALLENGE_RESPONSE),
+        (PasskeyLoginChallengeResponse, _PASSKEY_LOGIN_CHALLENGE_RESPONSE),
+    ],
+    ids=["signup", "login"],
+)
+def test_passkey_challenge_response_hides_auth_session_from_repr_and_str(model, payload):
+    challenge = model.model_validate(payload)
+
+    assert payload["auth_session"] not in repr(challenge)
+    assert payload["auth_session"] not in str(challenge)
+    assert challenge.auth_session == payload["auth_session"]
+    assert challenge.model_dump()["auth_session"] == payload["auth_session"]
+
+
+@pytest.mark.parametrize(
+    "model, payload, secret",
+    [
+        (PasskeySignupChallengeResponse, {"auth_session": "sess-secret-1"}, "sess-secret-1"),
+        (PasskeyLoginChallengeResponse, {"auth_session": "sess-secret-2"}, "sess-secret-2"),
+        (PasskeySignupChallengeResponse, "sess-secret-3", "sess-secret-3"),
+        (
+            PasskeyTokenResponse,
+            {"access_token": "at-secret", "refresh_token": "rt-secret"},
+            "rt-secret",
+        ),
+    ],
+    ids=["signup_missing_field", "login_missing_field", "signup_non_dict", "token_missing_field"],
+)
+def test_passkey_models_hide_input_from_validation_errors(model, payload, secret):
+    with pytest.raises(ValidationError) as exc:
+        model.model_validate(payload)
+
+    assert secret not in str(exc.value)
+    assert exc.value.error_count() >= 1
+
+
+@pytest.mark.asyncio
+async def test_passkey_signup_challenge_delivery_method_omitted_when_not_set(mocker):
+    client = _make_passkey_client()
+    mock_post = _mock_passkey_post(mocker, 200, _PASSKEY_SIGNUP_CHALLENGE_RESPONSE)
+
+    await client.passkey_signup_challenge()
+
+    assert "delivery_method" not in mock_post.call_args.kwargs["json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery_method", ["sms", "", "Text", "VOICE"])
+async def test_passkey_signup_challenge_rejects_unsupported_delivery_method_before_request(
+    mocker, delivery_method
+):
+    client = _make_passkey_client()
+    mock_post = _mock_passkey_post(mocker, 200, _PASSKEY_SIGNUP_CHALLENGE_RESPONSE)
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        await client.passkey_signup_challenge(delivery_method=delivery_method)
+
+    assert "delivery_method" in str(exc.value)
+    mock_post.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, payload",
+    [
+        ("passkey_signup_challenge", _PASSKEY_SIGNUP_CHALLENGE_RESPONSE),
+        ("passkey_login_challenge", _PASSKEY_LOGIN_CHALLENGE_RESPONSE),
+    ],
+    ids=["signup", "login"],
+)
+async def test_passkey_challenge_client_ip_sent_as_forwarded_for_header(mocker, method, payload):
+    client = _make_passkey_client()
+    mock_post = _mock_passkey_post(mocker, 200, payload)
+
+    await getattr(client, method)(client_ip="203.0.113.7")
+
+    assert mock_post.call_args.kwargs["headers"]["auth0-forwarded-for"] == "203.0.113.7"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, payload",
+    [
+        ("passkey_signup_challenge", _PASSKEY_SIGNUP_CHALLENGE_RESPONSE),
+        ("passkey_login_challenge", _PASSKEY_LOGIN_CHALLENGE_RESPONSE),
+    ],
+    ids=["signup", "login"],
+)
+async def test_passkey_challenge_forwarded_for_header_omitted_without_client_ip(mocker, method, payload):
+    client = _make_passkey_client()
+    mock_post = _mock_passkey_post(mocker, 200, payload)
+
+    await getattr(client, method)()
+
+    assert "auth0-forwarded-for" not in mock_post.call_args.kwargs.get("headers", {})
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_client_ip_sent_as_forwarded_for_header(mocker):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = _mock_passkey_post(mocker, 400, {"error": "invalid_grant"})
+
+    await _signin_expecting_error(client, client_ip="203.0.113.7")
+
+    assert mock_post.call_args.kwargs["headers"]["auth0-forwarded-for"] == "203.0.113.7"
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_forwarded_for_header_omitted_without_client_ip(mocker):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = _mock_passkey_post(mocker, 400, {"error": "invalid_grant"})
+
+    await _signin_expecting_error(client)
+
+    assert "auth0-forwarded-for" not in mock_post.call_args.kwargs["headers"]
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_client_ip_and_dpop_key_send_both_headers(mocker):
+    client = _make_passkey_signin_client(mocker)
+    mocker.patch.object(client, "_get_jwks_cached", return_value={})
+    mocker.patch.object(client, "_verify_and_decode_jwt", return_value={
+        "sub": "auth0|user123", "iss": "https://auth0.local/"
+    })
+    mock_post = _mock_passkey_post(mocker, 200, _PASSKEY_TOKEN_RESPONSE_DPOP)
+
+    await client.signin_with_passkey(
+        auth_session="session_abc123",
+        authn_response=_make_passkey_authn_response(),
+        dpop_key=jwk.JWK.generate(kty="EC", crv="P-256"),
+        client_ip="203.0.113.7",
+    )
+
+    headers = mock_post.call_args.kwargs["headers"]
+    assert headers["auth0-forwarded-for"] == "203.0.113.7"
+    assert "DPoP" in headers
+
+
+@pytest.mark.asyncio
+async def test_passkey_signup_challenge_unsupported_delivery_method_surfaces_server_error(mocker):
+    client = _make_passkey_client()
+    _mock_passkey_post(mocker, 400, {
+        "error": "invalid_request",
+        "error_description": "The requested media is not supported for this connection",
+    })
+
+    with pytest.raises(PasskeyError) as exc:
+        await client.passkey_signup_challenge(delivery_method="voice")
+
+    assert exc.value.code == PasskeyErrorCode.INVALID_REQUEST
+    assert "media is not supported" in exc.value.message
+
+
+async def _call_passkey_method(mocker, method):
+    if method == "signin_with_passkey":
+        client = _make_passkey_signin_client(mocker)
+        return client, lambda: _signin_expecting_error(client)
+    client = _make_passkey_client()
+
+    async def call():
+        with pytest.raises(PasskeyError) as exc:
+            await getattr(client, method)()
+        return exc.value
+
+    return client, call
+
+
+_PASSKEY_429_METHODS = ["passkey_signup_challenge", "passkey_login_challenge", "signin_with_passkey"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "body", "code", "message"),
+    [
+        ("passkey_signup_challenge", None, PasskeyErrorCode.CHALLENGE_FAILED,
+         "Passkey signup challenge failed with status 429"),
+        ("passkey_signup_challenge", {"error": "too_many_requests", "error_description": "Global rate limit exceeded"},
+         "too_many_requests", "Global rate limit exceeded"),
+        ("passkey_login_challenge", None, PasskeyErrorCode.CHALLENGE_FAILED,
+         "Passkey login challenge failed with status 429"),
+        ("passkey_login_challenge", {"error": "too_many_requests", "error_description": "Global rate limit exceeded"},
+         "too_many_requests", "Global rate limit exceeded"),
+        ("signin_with_passkey", None, PasskeyErrorCode.TOKEN_EXCHANGE_FAILED,
+         "Passkey token exchange failed with status 429"),
+        ("signin_with_passkey", {"error": "access_denied", "error_description": "Too Many Requests"},
+         "access_denied", "Too Many Requests"),
+    ],
+    ids=["signup_plain_text", "signup_json", "login_plain_text", "login_json", "token_plain_text", "token_json"],
+)
+async def test_passkey_rate_limited_keeps_released_code_and_sets_status_code(mocker, method, body, code, message):
+    _, call = await _call_passkey_method(mocker, method)
+    _mock_passkey_post(mocker, 429, body)
+
+    error = await call()
+
+    assert error.code == code
+    assert error.message == message
+    assert error.status_code == 429
+    assert error.is_verification_retryable is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "code"),
+    [
+        ("passkey_signup_challenge", PasskeyErrorCode.CHALLENGE_FAILED),
+        ("passkey_login_challenge", PasskeyErrorCode.CHALLENGE_FAILED),
+        ("signin_with_passkey", PasskeyErrorCode.TOKEN_EXCHANGE_FAILED),
+    ],
+)
+async def test_passkey_non_dict_json_error_body_keeps_status_code(mocker, method, code):
+    _, call = await _call_passkey_method(mocker, method)
+    _mock_passkey_post(mocker, 429, ["not", "a", "dict"])
+
+    error = await call()
+
+    assert error.code == code
+    assert error.status_code == 429
+    assert error.cause is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _PASSKEY_429_METHODS)
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [("30", 30), (None, None), ("Wed, 21 Oct 2026 07:28:00 GMT", None), ("soon", None), ("-5", None)],
+    ids=["seconds", "absent", "http_date", "garbage", "negative"],
+)
+async def test_passkey_rate_limited_exposes_retry_after(mocker, method, header, expected):
+    _, call = await _call_passkey_method(mocker, method)
+    mock_post = _mock_passkey_post(mocker, 429)
+    if header is not None:
+        mock_post.return_value.headers = {"Retry-After": header}
+
+    error = await call()
+
+    assert error.status_code == 429
+    assert error.retry_after == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "code"),
+    [
+        ("passkey_signup_challenge", PasskeyErrorCode.CHALLENGE_FAILED),
+        ("passkey_login_challenge", PasskeyErrorCode.CHALLENGE_FAILED),
+        ("signin_with_passkey", PasskeyErrorCode.TOKEN_EXCHANGE_FAILED),
+    ],
+)
+async def test_passkey_unavailable_exposes_status_code_and_retry_after(mocker, method, code):
+    _, call = await _call_passkey_method(mocker, method)
+    mock_post = _mock_passkey_post(mocker, 503)
+    mock_post.return_value.headers = {"Retry-After": "120"}
+
+    error = await call()
+
+    assert error.code == code
+    assert error.status_code == 503
+    assert error.retry_after == 120
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_wrong_code_error_is_verification_retryable(mocker):
+    client = _make_passkey_signin_client(mocker)
+    _mock_passkey_post(mocker, 400, {
+        "error": "invalid_grant",
+        "error_description": "Invalid or expired session",
+        "auth_session": "session_abc123",
+        "verification_required": ["email"],
+    })
+
+    error = await _signin_expecting_error(client, verification={"email": "000000"})
+
+    assert error.is_verification_retryable is True
+    assert error.code == "invalid_grant"
+    assert error.status_code == 400
+    assert error.auth_session == "session_abc123"
+    assert error.verification_required == ["email"]
+    assert "session_abc123" not in str(error)
+    assert "session_abc123" not in repr(error)
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_wrong_code_error_lists_every_remaining_identifier(mocker):
+    client = _make_passkey_signin_client(mocker)
+    _mock_passkey_post(mocker, 400, {
+        "error": "invalid_grant",
+        "error_description": "Invalid or expired session",
+        "auth_session": "session_abc123",
+        "verification_required": ["email", "phone"],
+    })
+
+    error = await _signin_expecting_error(client, verification={"email": "1", "phone": "2"})
+
+    assert error.verification_required == ["email", "phone"]
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_terminal_invalid_grant_is_not_retryable(mocker):
+    client = _make_passkey_signin_client(mocker)
+    _mock_passkey_post(mocker, 400, {
+        "error": "invalid_grant",
+        "error_description": "Invalid or expired session",
+    })
+
+    error = await _signin_expecting_error(client, verification={"email": "000000"})
+
+    assert error.is_verification_retryable is False
+    assert error.auth_session is None
+    assert error.verification_required is None
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_missing_code_is_invalid_request_and_not_retryable(mocker):
+    client = _make_passkey_signin_client(mocker)
+    _mock_passkey_post(mocker, 400, {
+        "error": "invalid_request",
+        "error_description": "Missing required parameter: verification.email",
+    })
+
+    error = await _signin_expecting_error(client)
+
+    assert error.code == PasskeyErrorCode.INVALID_REQUEST
+    assert error.is_verification_retryable is False
+    assert error.auth_session is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [400, 403])
+async def test_signin_with_passkey_unknown_session_is_not_retryable(mocker, status_code):
+    client = _make_passkey_signin_client(mocker)
+    _mock_passkey_post(mocker, status_code, {
+        "error": "invalid_grant",
+        "error_description": "Invalid or expired session",
+    })
+
+    error = await _signin_expecting_error(client)
+
+    assert error.is_verification_retryable is False
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_server_error_is_not_verification_retryable(mocker):
+    client = _make_passkey_signin_client(mocker)
+    _mock_passkey_post(mocker, 500, {"error": "server_error", "error_description": "unavailable"})
+
+    error = await _signin_expecting_error(client, verification={"email": "000000"})
+
+    assert error.code == "server_error"
+    assert error.is_verification_retryable is False
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_verification_forwarded(mocker):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = _mock_passkey_post(mocker, 400, {"error": "invalid_grant"})
+
+    await _signin_expecting_error(client, verification={"email": "123456", "phone": "654321"})
+
+    assert mock_post.call_args.kwargs["json"]["verification"] == {"email": "123456", "phone": "654321"}
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_verification_sent_as_json_object_on_the_wire(mocker):
+    client = _make_passkey_signin_client(mocker)
+    captured = {}
+
+    def handler(request):
+        captured["content_type"] = request.headers.get("content-type")
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(400, json={"error": "invalid_grant"})
+
+    mocker.patch.object(
+        client,
+        "_get_http_client",
+        side_effect=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    await _signin_expecting_error(client, verification={"email": "123456", "phone": "654321"})
+
+    assert captured["content_type"] == "application/json"
+    assert captured["body"]["verification"] == {"email": "123456", "phone": "654321"}
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_verification_none_values_dropped(mocker):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = _mock_passkey_post(mocker, 400, {"error": "invalid_grant"})
+
+    await _signin_expecting_error(client, verification={"email": "123456", "phone": None})
+
+    assert mock_post.call_args.kwargs["json"]["verification"] == {"email": "123456"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verification",
+    ["123456", ["123456"], 123456],
+    ids=["str", "list", "int"],
+)
+async def test_signin_with_passkey_verification_non_dict_raises_before_request(mocker, verification):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = _mock_passkey_post(mocker, 400, {"error": "invalid_grant"})
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        await client.signin_with_passkey(
+            auth_session="session_abc123",
+            authn_response=_make_passkey_authn_response(),
+            verification=verification,
+        )
+
+    assert exc.value.argument == "verification"
+    assert "123456" not in str(exc.value)
+    mock_post.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verification",
+    [{"phone_number": "123456"}, {"email": "123456", "otp": "654321"}, {"EMAIL": "123456"}],
+    ids=["phone_number", "extra_key", "wrong_case"],
+)
+async def test_signin_with_passkey_verification_unknown_key_raises_before_request(mocker, verification):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = _mock_passkey_post(mocker, 400, {"error": "invalid_grant"})
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        await client.signin_with_passkey(
+            auth_session="session_abc123",
+            authn_response=_make_passkey_authn_response(),
+            verification=verification,
+        )
+
+    assert exc.value.argument == "verification"
+    assert "123456" not in str(exc.value)
+    mock_post.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [123456, ["123456"], b"123456"], ids=["int", "list", "bytes"])
+async def test_signin_with_passkey_verification_non_string_code_raises_before_request(mocker, code):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = _mock_passkey_post(mocker, 400, {"error": "invalid_grant"})
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        await client.signin_with_passkey(
+            auth_session="session_abc123",
+            authn_response=_make_passkey_authn_response(),
+            verification={"email": code},
+        )
+
+    assert exc.value.argument == "verification"
+    mock_post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_verification_blank_codes_dropped(mocker):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = _mock_passkey_post(mocker, 400, {"error": "invalid_grant"})
+
+    await _signin_expecting_error(client, verification={"email": "123456", "phone": "   "})
+
+    assert mock_post.call_args.kwargs["json"]["verification"] == {"email": "123456"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verification",
+    [None, {}, {"email": None}, {"email": ""}, {"email": " ", "phone": None}],
+    ids=["none", "empty", "all_none", "blank", "blank_and_none"],
+)
+async def test_signin_with_passkey_verification_omitted_when_nothing_to_send(mocker, verification):
+    client = _make_passkey_signin_client(mocker)
+    mock_post = _mock_passkey_post(mocker, 400, {"error": "invalid_grant"})
+
+    await _signin_expecting_error(client, verification=verification)
+
+    assert "verification" not in mock_post.call_args.kwargs["json"]
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_wrong_code_then_corrected_code_succeeds_on_same_session(mocker):
+    client = _make_passkey_signin_client(mocker)
+    mocker.patch.object(client, "_get_jwks_cached", return_value={})
+    mocker.patch.object(client, "_verify_and_decode_jwt", return_value={
+        "sub": "auth0|user123", "iss": "https://auth0.local/"
+    })
+    mock_post = _mock_passkey_post(mocker, 400, {
+        "error": "invalid_grant",
+        "error_description": "Invalid or expired session",
+        "auth_session": "session_abc123",
+        "verification_required": ["email"],
+    })
+    success = AsyncMock()
+    success.status_code = 200
+    success.headers = {}
+    success.json = MagicMock(return_value=_PASSKEY_TOKEN_RESPONSE)
+    mock_post.side_effect = [mock_post.return_value, success]
+    authn_response = _make_passkey_authn_response()
+
+    with pytest.raises(PasskeyError) as exc:
+        await client.signin_with_passkey(
+            auth_session="session_abc123",
+            authn_response=authn_response,
+            verification={"email": "000000"},
+        )
+    assert exc.value.is_verification_retryable is True
+
+    result = await client.signin_with_passkey(
+        auth_session=exc.value.auth_session,
+        authn_response=authn_response,
+        verification={"email": "123456"},
+    )
+
+    assert isinstance(result, PasskeyLoginResult)
+    first_body, second_body = (call.kwargs["json"] for call in mock_post.call_args_list)
+    assert first_body["auth_session"] == second_body["auth_session"] == "session_abc123"
+    assert first_body["authn_response"] == second_body["authn_response"]
+    assert first_body["verification"] == {"email": "000000"}
+    assert second_body["verification"] == {"email": "123456"}
+
+
+@pytest.mark.asyncio
+async def test_signin_with_passkey_verification_with_dpop_key_sends_both(mocker):
+    client = _make_passkey_signin_client(mocker)
+    mocker.patch.object(client, "_get_jwks_cached", return_value={})
+    mocker.patch.object(client, "_verify_and_decode_jwt", return_value={
+        "sub": "auth0|user123", "iss": "https://auth0.local/"
+    })
+    mock_post = _mock_passkey_post(mocker, 200, _PASSKEY_TOKEN_RESPONSE_DPOP)
+
+    await client.signin_with_passkey(
+        auth_session="session_abc123",
+        authn_response=_make_passkey_authn_response(),
+        dpop_key=jwk.JWK.generate(kty="EC", crv="P-256"),
+        verification={"email": "123456"},
+    )
+
+    kwargs = mock_post.call_args.kwargs
+    assert kwargs["json"]["verification"] == {"email": "123456"}
+    assert "DPoP" in kwargs["headers"]
+
+
 # =============================================================================
 # IPSIE session_expiry enforcement
 # =============================================================================
@@ -8902,3 +11027,1551 @@ async def test_complete_interactive_login_milliseconds_ceiling_fails_open(mocker
     mock_state_store.set.assert_awaited_once()
     stored_state = mock_state_store.set.call_args.args[1]
     assert stored_state.internal.session_expires_at is None
+
+
+# =============================================================================
+# ANONYMOUS SESSIONS - WIRING AND LOGIN-INJECTION TESTS
+# =============================================================================
+
+
+def _make_anon_context(**overrides):
+    ts_keys = {"access_token", "expires_at", "audience", "scope"}
+    ts_defaults = {
+        "access_token": "anon_at1",
+        "expires_at": int(time.time()) + 3600,
+    }
+    ctx_defaults = {
+        "session_token": "ANON_TOKEN_1",
+        "created_at": int(time.time()),
+    }
+    for k in list(overrides):
+        if k in ts_keys:
+            ts_defaults[k] = overrides.pop(k)
+        else:
+            ctx_defaults[k] = overrides.pop(k)
+    token_set = AnonymousTokenSetEntry(**ts_defaults)
+    context = AnonymousSessionContext(token_sets=[token_set], **ctx_defaults)
+    return context.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_server_client_anonymous_property():
+    """ServerClient exposes an 'anonymous' property returning an AnonymousClient instance."""
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        secret="a-test-secret-with-enough-length",
+        transaction_store=AsyncMock(),
+        state_store=AsyncMock(),
+    )
+    assert isinstance(client.anonymous, AnonymousClient)
+
+
+@pytest.mark.asyncio
+async def test_anonymous_client_receives_own_store_not_state_store():
+    """The anonymous client must never share the authenticated state store instance."""
+    state_store = AsyncMock()
+    anon_store = OneSlotStore()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        secret="a-test-secret-with-enough-length",
+        transaction_store=AsyncMock(),
+        state_store=state_store,
+        anonymous_store=anon_store,
+    )
+    assert client.anonymous._anonymous_store is anon_store
+    assert client.anonymous._anonymous_store is not state_store
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_no_anonymous_session_is_byte_identical(mocker):
+    """No anonymous store configured -> injection is a complete no-op, existing behaviour unchanged."""
+    mock_transaction_store = AsyncMock()
+    mock_state_store = AsyncMock()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=mock_state_store,
+        transaction_store=mock_transaction_store,
+        secret="some-secret",
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    captured = {}
+
+    def fake_create_url(endpoint, **kwargs):
+        captured.update(kwargs)
+        return ("https://auth0.local/authorize?client_id=<client_id>", "some_state")
+
+    mocker.patch.object(client._oauth, "create_authorization_url", side_effect=fake_create_url)
+    await client.start_interactive_login()
+    assert "session_token" not in captured
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_injects_transfer_ticket_not_session_token(mocker):
+    """The /authorize URL carries the minted anon_transfer_token, never the raw session_token."""
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret=secret,
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    mocker.patch.object(
+        client._anonymous_client,
+        "exchange_transfer_token_for_injection",
+        AsyncMock(return_value="TICKET_ABC"),
+    )
+    captured = {}
+
+    def fake_create_url(endpoint, **kwargs):
+        captured.update(kwargs)
+        return ("https://auth0.local/authorize?client_id=<client_id>", "some_state")
+
+    mocker.patch.object(client._oauth, "create_authorization_url", side_effect=fake_create_url)
+    await client.start_interactive_login()
+    assert captured.get("anon_transfer_token") == "TICKET_ABC"
+    assert "session_token" not in captured
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_does_not_persist_transfer_token_in_transaction_data(mocker):
+    """The short-lived ticket rides the URL only and is never written to the transaction record."""
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    mock_transaction_store = AsyncMock()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=mock_transaction_store,
+        anonymous_store=anon_store,
+        secret=secret,
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    mocker.patch.object(
+        client._anonymous_client,
+        "exchange_transfer_token_for_injection",
+        AsyncMock(return_value="TICKET_ABC"),
+    )
+    mocker.patch.object(
+        client._oauth,
+        "create_authorization_url",
+        return_value=("https://auth0.local/authorize?client_id=<client_id>", "some_state"),
+    )
+    await client.start_interactive_login()
+    stored_tx = mock_transaction_store.set.call_args.args[1]
+    assert not hasattr(stored_tx, "session_token")
+    assert not hasattr(stored_tx, "anon_transfer_token")
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_absent_session_no_param(mocker):
+    """An empty anonymous store behaves exactly like no anonymous_store configured."""
+    anon_store = OneSlotStore()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret="a-test-secret-with-enough-length",
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    captured = {}
+
+    def fake_create_url(endpoint, **kwargs):
+        captured.update(kwargs)
+        return ("https://auth0.local/authorize?client_id=<client_id>", "some_state")
+
+    mocker.patch.object(client._oauth, "create_authorization_url", side_effect=fake_create_url)
+    await client.start_interactive_login()
+    assert "session_token" not in captured
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_malformed_anonymous_token_denies_link_allows_login(mocker):
+    """An undecryptable stored token denies the link but never aborts the login."""
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, {"context": "not-a-valid-jwe"})
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret="a-test-secret-with-enough-length",
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    mocker.patch.object(
+        client._oauth,
+        "create_authorization_url",
+        return_value=("https://auth0.local/authorize?client_id=<client_id>", "some_state"),
+    )
+    url = await client.start_interactive_login()
+    assert url == "https://auth0.local/authorize?client_id=<client_id>"
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_injects_transfer_token_on_par_branch(mocker):
+    """PAR includes anon_transfer_token in the PAR request body when a session is active."""
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret=secret,
+        authorization_params={"redirect_uri": "/test_redirect_uri", "response_type": "code"},
+        pushed_authorization_requests=True,
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "authorization_endpoint": "https://auth0.local/authorize",
+            "pushed_authorization_request_endpoint": "https://auth0.local/oauth/par",
+        },
+    )
+    exchange = mocker.patch.object(
+        client._anonymous_client,
+        "exchange_transfer_token_for_injection",
+        AsyncMock(return_value="TICKET_ABC"),
+    )
+    captured = {}
+
+    class _FakePost:
+        status_code = 201
+
+        def json(self):
+            return {"request_uri": "urn:ietf:params:oauth:request_uri:xyz"}
+
+    class _FakeHttpClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, **kwargs):
+            captured.update(kwargs.get("data", {}))
+            return _FakePost()
+
+    mocker.patch("httpx.AsyncClient", _FakeHttpClient)
+    await client.start_interactive_login()
+    exchange.assert_awaited_once()
+    assert captured.get("anon_transfer_token") == "TICKET_ABC"
+    assert "session_token" not in captured
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_constructor_fixation_blocked_no_active_session():
+    """The unconditional pop() at the injection site blocks a session_token supplied via constructor authorization_params."""
+    assert "session_token" in INTERNAL_AUTHORIZE_PARAMS  # belt-and-braces still present
+
+    anon_store = OneSlotStore()  # no session -> the vulnerable case
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret="a-test-secret-with-enough-length",
+        authorization_params={
+            "redirect_uri": "/test_redirect_uri",
+            "session_token": "ATTACKER_SUPPLIED",
+        },
+    )
+    with patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        AsyncMock(return_value={"authorization_endpoint": "https://auth0.local/authorize"}),
+    ):
+        captured = {}
+
+        def fake_create_url(endpoint, **kwargs):
+            captured.update(kwargs)
+            return ("https://auth0.local/authorize?client_id=<client_id>", "some_state")
+
+        with patch.object(client._oauth, "create_authorization_url", side_effect=fake_create_url):
+            await client.start_interactive_login()
+    assert captured.get("session_token") is None
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_per_call_fixation_also_blocked(mocker):
+    """The same vector via options.authorization_params (per-call) is caught by the existing filter."""
+    anon_store = OneSlotStore()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret="a-test-secret-with-enough-length",
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    captured = {}
+
+    def fake_create_url(endpoint, **kwargs):
+        captured.update(kwargs)
+        return ("https://auth0.local/authorize?client_id=<client_id>", "some_state")
+
+    mocker.patch.object(client._oauth, "create_authorization_url", side_effect=fake_create_url)
+    await client.start_interactive_login(
+        StartInteractiveLoginOptions(authorization_params={"session_token": "ATTACKER_SUPPLIED"})
+    )
+    assert captured.get("session_token") is None
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_does_not_clobber_organization_or_invitation(mocker):
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret=secret,
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    mocker.patch.object(
+        client._anonymous_client,
+        "exchange_transfer_token_for_injection",
+        AsyncMock(return_value="TICKET_ABC"),
+    )
+    captured = {}
+
+    def fake_create_url(endpoint, **kwargs):
+        captured.update(kwargs)
+        return ("https://auth0.local/authorize?client_id=<client_id>", "some_state")
+
+    mocker.patch.object(client._oauth, "create_authorization_url", side_effect=fake_create_url)
+    await client.start_interactive_login(
+        StartInteractiveLoginOptions(organization="org_abc123", invitation="inv_xyz")
+    )
+    assert captured.get("organization") == "org_abc123"
+    assert captured.get("invitation") == "inv_xyz"
+    assert captured.get("anon_transfer_token") == "TICKET_ABC"
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_injects_on_enterprise_connect(mocker):
+    """Enterprise Connect injects the transfer ticket the same as any other flow."""
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret=secret,
+        enterprise_connect=True,
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    exchange = mocker.patch.object(
+        client._anonymous_client,
+        "exchange_transfer_token_for_injection",
+        AsyncMock(return_value="TICKET_ABC"),
+    )
+    captured = {}
+
+    def fake_create_url(endpoint, **kwargs):
+        captured.update(kwargs)
+        return ("https://auth0.local/authorize?client_id=<client_id>", "some_state")
+
+    mocker.patch.object(client._oauth, "create_authorization_url", side_effect=fake_create_url)
+    await client.start_interactive_login()
+    exchange.assert_awaited_once()
+    assert captured.get("anon_transfer_token") == "TICKET_ABC"
+    assert "session_token" not in captured
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_fail_open_when_exchange_returns_none(mocker):
+    """A failed/absent exchange yields no param and still returns the login URL."""
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret=secret,
+        authorization_params={"redirect_uri": "/test_redirect_uri"},
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"authorization_endpoint": "https://auth0.local/authorize"},
+    )
+    mocker.patch.object(
+        client._anonymous_client,
+        "exchange_transfer_token_for_injection",
+        AsyncMock(return_value=None),
+    )
+    captured = {}
+
+    def fake_create_url(endpoint, **kwargs):
+        captured.update(kwargs)
+        return ("https://auth0.local/authorize?client_id=<client_id>", "some_state")
+
+    mocker.patch.object(client._oauth, "create_authorization_url", side_effect=fake_create_url)
+    url = await client.start_interactive_login()
+    assert "anon_transfer_token" not in captured
+    assert url == "https://auth0.local/authorize?client_id=<client_id>"
+
+
+# ── end anonymous session on authenticated logout ───────────────────────────────
+
+
+# ── clear_anonymous_session_on_login ────────────────────────────────────────────
+
+
+def _setup_complete_interactive_login(client, mocker):
+    """Patch the minimum set of collaborators needed for complete_interactive_login to succeed."""
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"issuer": "https://auth0.local/", "token_endpoint": "https://auth0.local/token"},
+    )
+    mocker.patch.object(client, "_get_jwks_cached", return_value={"keys": [{"kty": "RSA", "kid": "k1"}]})
+    mocker.patch.object(
+        client._oauth,
+        "fetch_token",
+        AsyncMock(return_value={"access_token": "at1", "id_token": "id_jwt", "scope": "openid"}),
+    )
+    mocker.patch("jwt.get_unverified_header", return_value={"kid": "k1"})
+    mock_key = mocker.MagicMock()
+    mock_key.key = "pem"
+    mocker.patch("jwt.PyJWK.from_dict", return_value=mock_key)
+    mocker.patch(
+        "jwt.decode",
+        return_value={"sub": "u1", "iss": "https://auth0.local/", "aud": "cid"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_complete_interactive_login_does_not_clear_anonymous_session_when_disabled(mocker):
+    """With clear_anonymous_session_on_login=False, the anonymous session is not touched on login."""
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    tx_store = AsyncMock()
+    tx_store.get.return_value = TransactionData(code_verifier="cv1", domain="auth0.local")
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        transaction_store=tx_store,
+        state_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret=secret,
+        clear_anonymous_session_on_login=False,
+    )
+    _setup_complete_interactive_login(client, mocker)
+    logout_spy = mocker.patch.object(client._anonymous_client, "logout", AsyncMock())
+
+    await client.complete_interactive_login("https://auth0.local/cb?code=c&state=s")
+
+    logout_spy.assert_not_awaited()
+    assert anon_store.slot is not None
+
+
+@pytest.mark.asyncio
+async def test_complete_interactive_login_clears_anonymous_session_by_default(mocker):
+    """By default (clear_anonymous_session_on_login=True), anonymous.logout() is called after the session is written."""
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    tx_store = AsyncMock()
+    tx_store.get.return_value = TransactionData(code_verifier="cv1", domain="auth0.local")
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        transaction_store=tx_store,
+        state_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret=secret,
+    )
+    _setup_complete_interactive_login(client, mocker)
+    logout_spy = mocker.patch.object(client._anonymous_client, "logout", AsyncMock())
+
+    result = await client.complete_interactive_login("https://auth0.local/cb?code=c&state=s")
+
+    assert "state_data" in result
+    logout_spy.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_complete_interactive_login_cleanup_failure_does_not_fail_login(mocker):
+    """A failing anonymous.logout() is swallowed and must never fail an otherwise-successful login."""
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    tx_store = AsyncMock()
+    tx_store.get.return_value = TransactionData(code_verifier="cv1", domain="auth0.local")
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        transaction_store=tx_store,
+        state_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret=secret,
+        clear_anonymous_session_on_login=True,
+    )
+    _setup_complete_interactive_login(client, mocker)
+    mocker.patch.object(
+        client._anonymous_client, "logout", AsyncMock(side_effect=Exception("store down"))
+    )
+
+    result = await client.complete_interactive_login("https://auth0.local/cb?code=c&state=s")
+
+    assert "state_data" in result
+
+
+class _CapturingHttpClient:
+    """Fake httpx.AsyncClient that records POST URLs and returns a fixed status."""
+
+    posted: list = []
+    status = 204
+
+    def __init__(self, *a, **k):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def post(self, url, **kwargs):
+        type(self).posted.append(url)
+
+        class _Resp:
+            status_code = _CapturingHttpClient.status
+
+            def json(self):
+                return {}
+
+        return _Resp()
+
+
+@pytest.mark.asyncio
+async def test_logout_ends_active_anonymous_session(mocker):
+    """Authenticated logout clears the local anonymous session with no remote call."""
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret=secret,
+    )
+    _CapturingHttpClient.posted = []
+    _CapturingHttpClient.status = 204
+    mocker.patch("httpx.AsyncClient", _CapturingHttpClient)
+
+    url = await client.logout()
+
+    assert not any(u.endswith("/anonymous/logout") for u in _CapturingHttpClient.posted)
+    assert anon_store.slot is None
+    assert "logout" in url
+
+
+@pytest.mark.asyncio
+async def test_logout_no_anonymous_session_makes_no_remote_call(mocker):
+    """With no active anonymous session, authenticated logout makes no anonymous remote call."""
+    anon_store = OneSlotStore()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret="a-test-secret-with-enough-length",
+    )
+    _CapturingHttpClient.posted = []
+    _CapturingHttpClient.status = 204
+    mocker.patch("httpx.AsyncClient", _CapturingHttpClient)
+
+    await client.logout()
+
+    assert _CapturingHttpClient.posted == []
+
+
+@pytest.mark.asyncio
+async def test_logout_unchanged_without_anonymous_store(mocker):
+    """With no anonymous_store configured, logout is unchanged and makes no anonymous remote call."""
+    mock_state_store = AsyncMock()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        state_store=mock_state_store,
+        secret="a-test-secret-with-enough-length",
+    )
+    _CapturingHttpClient.posted = []
+    _CapturingHttpClient.status = 204
+    mocker.patch("httpx.AsyncClient", _CapturingHttpClient)
+
+    url = await client.logout()
+
+    mock_state_store.delete.assert_awaited_once()
+    assert _CapturingHttpClient.posted == []
+    assert "logout" in url
+
+
+@pytest.mark.asyncio
+async def test_logout_survives_anonymous_session_cleanup_failure(mocker):
+    """A failure clearing the anonymous session must not break the authenticated logout."""
+    anon_store = AsyncMock()
+    anon_store.get = AsyncMock(return_value={"context": "encrypted"})
+    anon_store.delete = AsyncMock(side_effect=RuntimeError("store delete failed"))
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        state_store=AsyncMock(),
+        transaction_store=AsyncMock(),
+        anonymous_store=anon_store,
+        secret="a-test-secret-with-enough-length",
+    )
+    _CapturingHttpClient.posted = []
+    _CapturingHttpClient.status = 204
+    mocker.patch("httpx.AsyncClient", _CapturingHttpClient)
+
+    url = await client.logout()
+
+    assert "logout" in url
+    anon_store.delete.assert_awaited_once()
+
+
+# ── Store-collision regression ─────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_anonymous_write_cannot_destroy_authenticated_session_on_shared_store():
+    """A write to the anonymous store instance never touches the authenticated session on a separate store instance."""
+    shared_store = OneSlotStore()
+    shared_store.slot = ("_a0_session", {"user": {"sub": "real_user"}})
+
+    anon_store = OneSlotStore()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        secret="a-test-secret-with-enough-length",
+        transaction_store=AsyncMock(),
+        state_store=shared_store,
+        anonymous_store=anon_store,
+    )
+    await client.anonymous._anonymous_store.set(
+        ANON_IDENTIFIER, _make_anon_context()
+    )
+
+    assert shared_store.slot == ("_a0_session", {"user": {"sub": "real_user"}})
+    session = await client.get_session()
+    assert session is not None
+    assert session.get("user", {}).get("sub") == "real_user"
+
+
+@pytest.mark.asyncio
+async def test_missing_anonymous_store_fails_closed_never_falls_back_to_state_store():
+    """A missing anonymous_store raises before any write, never silently falling back to state_store."""
+    shared_store = OneSlotStore()
+    shared_store.slot = ("_a0_session", {"user": {"sub": "real_user"}})
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        secret="a-test-secret-with-enough-length",
+        transaction_store=AsyncMock(),
+        state_store=shared_store,
+        # anonymous_store intentionally omitted
+    )
+    with pytest.raises(ConfigurationError):
+        await client.anonymous.create_session(audience="aud", scope="s")
+    assert shared_store.slot == ("_a0_session", {"user": {"sub": "real_user"}})
+
+
+def test_anonymous_store_same_instance_as_state_store_raises_at_init():
+    """Passing the same store instance for both anonymous_store and state_store raises at construction."""
+    shared_store = OneSlotStore()
+    with pytest.raises(ConfigurationError, match="distinct store instance"):
+        ServerClient(
+            domain="auth0.local",
+            client_id="cid",
+            client_secret="csecret",
+            secret="a-test-secret-with-enough-length",
+            transaction_store=AsyncMock(),
+            state_store=shared_store,
+            anonymous_store=shared_store,
+        )
+
+
+@pytest.mark.asyncio
+async def test_get_session_and_get_user_unaffected_by_active_anonymous_session():
+    """Anonymous state never touches _a0_session. get_session()/get_user() see no new keys."""
+    secret = "a-test-secret-with-enough-length"
+    anon_store = OneSlotStore()
+    anon_store.slot = (ANON_IDENTIFIER, _make_anon_context())
+    mock_state_store = AsyncMock()
+    mock_state_store.get = AsyncMock(return_value=None)
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="cid",
+        client_secret="csecret",
+        secret=secret,
+        transaction_store=AsyncMock(),
+        state_store=mock_state_store,
+        anonymous_store=anon_store,
+    )
+    assert await client.get_session() is None
+    assert await client.get_user() is None
+
+
+# === Enterprise Connect ===
+
+def _make_ec_client(**overrides):
+    kwargs = {
+        "domain": "auth0.local",
+        "client_id": "client_id",
+        "client_secret": "client_secret",
+        "secret": "some-secret",
+        "transaction_store": AsyncMock(),
+        "enterprise_connect": True,
+    }
+    kwargs.update(overrides)
+    return ServerClient(**kwargs)
+
+
+def _webfinger_response(status_code):
+    response = MagicMock()
+    response.status_code = status_code
+    return response
+
+
+@pytest.mark.asyncio
+async def test_enterprise_connect_warns_on_offline_access_scope():
+    with pytest.warns(UserWarning, match="offline_access"):
+        _make_ec_client(authorization_params={"scope": "openid profile offline_access"})
+
+
+@pytest.mark.asyncio
+async def test_enterprise_connect_warns_on_static_organization():
+    with pytest.warns(UserWarning, match="organization"):
+        _make_ec_client(organization="org_static")
+
+
+@pytest.mark.asyncio
+async def test_enterprise_connect_clean_config_does_not_warn():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _make_ec_client(authorization_params={"scope": "openid profile email"})
+
+
+@pytest.mark.asyncio
+async def test_offline_access_without_enterprise_connect_does_not_warn():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ServerClient(
+            domain="auth0.local",
+            client_id="client_id",
+            client_secret="client_secret",
+            secret="some-secret",
+            transaction_store=AsyncMock(),
+            organization="org_static",
+            authorization_params={"scope": "openid offline_access"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_complete_interactive_login_uses_mtls_token_endpoint(mocker):
+    mock_tx_store = AsyncMock()
+    mock_tx_store.get.return_value = TransactionData(
+        code_verifier="cv",
+        domain="auth0.local",
+        app_state=None,
+    )
+    mock_tx_store.delete = AsyncMock()
+    mock_state_store = AsyncMock()
+    mock_state_store.get = AsyncMock(return_value=None)
+    mock_state_store.set = AsyncMock()
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ssl.create_default_context(),
+        secret="<secret>",
+        redirect_uri="https://app/cb",
+        transaction_store=mock_tx_store,
+        state_store=mock_state_store,
+    )
+
+    mtls_metadata = {
+        "issuer": "https://auth0.local/",
+        "token_endpoint": "https://auth0.local/oauth/token",
+        "mtls_endpoint_aliases": {"token_endpoint": "https://mtls.auth0.local/oauth/token"},
+    }
+    mocker.patch.object(client, "_get_oidc_metadata_cached", AsyncMock(return_value=mtls_metadata))
+    mocker.patch.object(client._oauth, "metadata", mtls_metadata)
+
+    fetch_token = AsyncMock(return_value={"access_token": "at", "expires_in": 3600})
+    mocker.patch.object(client._oauth, "fetch_token", fetch_token)
+
+    await client.complete_interactive_login("https://app/cb?code=abc&state=xyz")
+
+    called_endpoint = fetch_token.call_args[0][0]
+    assert called_endpoint == "https://mtls.auth0.local/oauth/token"
+
+
+@pytest.mark.asyncio
+async def test_complete_interactive_login_warns_when_token_not_cert_bound(mocker):
+    mock_tx_store = AsyncMock()
+    mock_tx_store.get.return_value = TransactionData(
+        code_verifier="cv", domain="auth0.local", app_state=None
+    )
+    mock_tx_store.delete = AsyncMock()
+    mock_state_store = AsyncMock()
+    mock_state_store.get = AsyncMock(return_value=None)
+    mock_state_store.set = AsyncMock()
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ssl.create_default_context(),
+        secret="<secret>",
+        redirect_uri="https://app/cb",
+        transaction_store=mock_tx_store,
+        state_store=mock_state_store,
+    )
+    mtls_metadata = {
+        "issuer": "https://auth0.local/",
+        "token_endpoint": "https://auth0.local/oauth/token",
+        "mtls_endpoint_aliases": {"token_endpoint": "https://mtls.auth0.local/oauth/token"},
+    }
+    mocker.patch.object(client, "_get_oidc_metadata_cached", AsyncMock(return_value=mtls_metadata))
+    mocker.patch.object(client._oauth, "metadata", mtls_metadata)
+    mocker.patch.object(
+        client._oauth, "fetch_token",
+        AsyncMock(return_value={
+            "access_token": jwt.encode({"sub": "user123"}, "s", algorithm="HS256"),
+            "expires_in": 3600,
+        })
+    )
+    mock_logger = mocker.patch("auth0_server_python.auth_server.server_client.logger")
+
+    await client.complete_interactive_login("https://app/cb?code=abc&state=xyz")
+
+    mock_logger.warning.assert_called_once()
+
+
+# ============================================================================
+# mTLS CLIENT AUTHENTICATION
+# ============================================================================
+
+
+def _dummy_ssl_context():
+    return ssl.create_default_context()
+
+
+@pytest.mark.asyncio
+async def test_mtls_requires_ssl_context():
+    with pytest.raises(ConfigurationError):
+        ServerClient(
+            domain="auth0.local",
+            client_id="<client_id>",
+            use_mtls=True,
+            secret="<secret>",
+        )
+
+
+@pytest.mark.asyncio
+async def test_is_federated_domain_true_on_200(mocker):
+    client = _make_ec_client()
+    mocker.patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        return_value=_webfinger_response(200),
+    )
+    assert await client._is_federated_domain("managed.example") is True
+
+
+@pytest.mark.asyncio
+async def test_is_federated_domain_fails_closed_on_403(mocker):
+    client = _make_ec_client()
+    mocker.patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        return_value=_webfinger_response(403),
+    )
+    assert await client._is_federated_domain("managed.example") is False
+
+
+@pytest.mark.asyncio
+async def test_is_federated_domain_fails_closed_on_network_error(mocker):
+    client = _make_ec_client()
+    mocker.patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        side_effect=httpx.ConnectError("boom"),
+    )
+    assert await client._is_federated_domain("managed.example") is False
+
+
+@pytest.mark.asyncio
+async def test_is_federated_domain_empty_input_returns_false(mocker):
+    client = _make_ec_client()
+    get = mocker.patch("httpx.AsyncClient.get", new_callable=AsyncMock)
+    assert await client._is_federated_domain("") is False
+    get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_is_federated_domain_caches_positive_result(mocker):
+    client = _make_ec_client()
+    get = mocker.patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        return_value=_webfinger_response(200),
+    )
+    assert await client._is_federated_domain("managed.example") is True
+    assert await client._is_federated_domain("managed.example") is True
+    assert get.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_is_federated_domain_does_not_cache_403(mocker):
+    client = _make_ec_client()
+    get = mocker.patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        return_value=_webfinger_response(403),
+    )
+    assert await client._is_federated_domain("managed.example") is False
+    assert await client._is_federated_domain("managed.example") is False
+    assert get.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_is_federated_domain_warns_and_fails_closed_on_429(mocker):
+    client = _make_ec_client()
+    mocker.patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        return_value=_webfinger_response(429),
+    )
+    with pytest.warns(UserWarning, match="rate-limited"):
+        assert await client._is_federated_domain("managed.example") is False
+
+
+@pytest.mark.asyncio
+async def test_is_federated_domain_true_cached_for_60s(mocker):
+    client = _make_ec_client()
+    mocker.patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        return_value=_webfinger_response(200),
+    )
+    before = time.time()
+    await client._is_federated_domain("managed.example")
+    entry = client._webfinger_cache.get("auth0.local:managed.example")
+    assert entry is not None
+    assert 59 <= entry["expires_at"] - before <= 61
+
+
+@pytest.mark.asyncio
+async def test_is_federated_domain_false_404_cached_for_15s(mocker):
+    client = _make_ec_client()
+    mocker.patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        return_value=_webfinger_response(404),
+    )
+    before = time.time()
+    await client._is_federated_domain("managed.example")
+    entry = client._webfinger_cache.get("auth0.local:managed.example")
+    assert entry is not None
+    assert 14 <= entry["expires_at"] - before <= 16
+
+
+@pytest.mark.asyncio
+async def test_is_federated_domain_error_responses_not_cached(mocker):
+    for status in (403, 429, 500):
+        client = _make_ec_client()
+        mocker.patch(
+            "httpx.AsyncClient.get",
+            new_callable=AsyncMock,
+            return_value=_webfinger_response(status),
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            await client._is_federated_domain("managed.example")
+        assert "auth0.local:managed.example" not in client._webfinger_cache
+
+
+@pytest.mark.asyncio
+async def test_standalone_is_federated_domain(mocker):
+    mocker.patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        return_value=_webfinger_response(200),
+    )
+    assert await is_federated_domain("auth0.local", "managed.example") is True
+
+
+@pytest.mark.asyncio
+async def test_standalone_is_federated_domain_fails_closed(mocker):
+    mocker.patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        side_effect=httpx.ConnectError("boom"),
+    )
+    assert await is_federated_domain("auth0.local", "managed.example") is False
+
+
+@pytest.mark.asyncio
+async def test_start_enterprise_login_returns_none_for_unmanaged_domain(mocker):
+    client = _make_ec_client()
+    mocker.patch.object(client, "_is_federated_domain", AsyncMock(return_value=False))
+    delegate = mocker.patch.object(client, "start_interactive_login", AsyncMock())
+
+    result = await client.start_enterprise_login(
+        StartEnterpriseLoginOptions(email="user@gmail.com")
+    )
+
+    assert result is None
+    delegate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_start_enterprise_login_injects_login_hint_for_managed_domain(mocker):
+    client = _make_ec_client()
+    mocker.patch.object(client, "_is_federated_domain", AsyncMock(return_value=True))
+    delegate = mocker.patch.object(
+        client, "start_interactive_login", AsyncMock(return_value="https://auth0.local/authorize?x=1")
+    )
+
+    result = await client.start_enterprise_login(
+        StartEnterpriseLoginOptions(email="user@managed.example")
+    )
+
+    assert result == "https://auth0.local/authorize?x=1"
+    login_options = delegate.await_args.args[0]
+    assert login_options.authorization_params["login_hint"] == "user@managed.example"
+    assert login_options.organization is None
+
+
+@pytest.mark.asyncio
+async def test_start_enterprise_login_missing_email_raises():
+    client = _make_ec_client()
+    with pytest.raises(MissingRequiredArgumentError):
+        await client.start_enterprise_login(StartEnterpriseLoginOptions(email=""))
+
+
+@pytest.mark.asyncio
+async def test_start_enterprise_login_invalid_email_raises(mocker):
+    client = _make_ec_client()
+    mocker.patch.object(client, "_is_federated_domain", AsyncMock(return_value=True))
+    with pytest.raises(InvalidArgumentError):
+        await client.start_enterprise_login(StartEnterpriseLoginOptions(email="not-an-email"))
+
+
+@pytest.mark.asyncio
+async def test_start_interactive_login_ignores_static_org_in_enterprise_connect(mocker):
+    client = _make_ec_client(organization="org_static", redirect_uri="https://app.example/cb")
+    client._organization = "org_static"
+    mock_tx = client._transaction_store
+    mock_tx.set = AsyncMock()
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={
+            "issuer": "https://auth0.local/",
+            "authorization_endpoint": "https://auth0.local/authorize",
+        },
+    )
+
+    options = StartInteractiveLoginOptions(authorization_params={"login_hint": "user@managed.example"})
+    url = await client.start_interactive_login(options)
+
+    query = parse_qs(urlparse(url).query)
+    assert "organization" not in query
+
+
+@pytest.mark.asyncio
+async def test_complete_interactive_login_enterprise_connect_returns_claims(mocker):
+    mock_tx_store = AsyncMock()
+    mock_tx_store.get.return_value = TransactionData(
+        code_verifier="123",
+        app_state={"foo": "bar"},
+        domain="auth0.local",
+    )
+    mock_state_store = AsyncMock()
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        transaction_store=mock_tx_store,
+        state_store=mock_state_store,
+        secret="some-secret",
+        enterprise_connect=True,
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"issuer": "https://auth0.local/", "token_endpoint": "https://auth0.local/token"},
+    )
+    mocker.patch.object(client._oauth, "metadata", {"token_endpoint": "https://auth0.local/token"})
+    async_fetch_token = AsyncMock(
+        return_value={
+            "access_token": "token123",
+            "id_token": "raw-id-token",
+            "expires_in": 3600,
+            "scope": "openid profile",
+            "userinfo": {"sub": "user123", "org_id": "org_xyz"},
+        }
+    )
+    mocker.patch.object(client._oauth, "fetch_token", async_fetch_token)
+
+    result = await client.complete_interactive_login("https://myapp.com/callback?code=abc&state=xyz")
+
+    assert result["user"]["sub"] == "user123"
+    assert result["user"]["org_id"] == "org_xyz"
+    assert result["id_token"] == "raw-id-token"
+    assert result["domain"] == "auth0.local"
+    assert result["token_set"]["access_token"] == "token123"
+    assert result["app_state"] == {"foo": "bar"}
+    assert "state_data" not in result
+    mock_state_store.set.assert_not_awaited()
+    mock_tx_store.delete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_get_session_raises_in_enterprise_connect():
+    client = _make_ec_client()
+    with pytest.raises(EnterpriseConnectError) as exc:
+        await client.get_session()
+    assert exc.value.code == EnterpriseConnectErrorCode.NOT_SUPPORTED
+
+
+@pytest.mark.asyncio
+async def test_complete_interactive_login_enterprise_connect_no_claims_raises(mocker):
+    mock_tx_store = AsyncMock()
+    mock_tx_store.get.return_value = TransactionData(
+        code_verifier="123",
+        app_state={"foo": "bar"},
+        domain="auth0.local",
+    )
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        transaction_store=mock_tx_store,
+        state_store=AsyncMock(),
+        secret="some-secret",
+        enterprise_connect=True,
+    )
+    mocker.patch.object(
+        client,
+        "_get_oidc_metadata_cached",
+        return_value={"issuer": "https://auth0.local/", "token_endpoint": "https://auth0.local/token"},
+    )
+    mocker.patch.object(client._oauth, "metadata", {"token_endpoint": "https://auth0.local/token"})
+    mocker.patch.object(
+        client._oauth,
+        "fetch_token",
+        AsyncMock(return_value={"access_token": "token123", "expires_in": 3600, "scope": "openid"}),
+    )
+
+    with pytest.raises(ApiError) as exc:
+        await client.complete_interactive_login("https://myapp.com/callback?code=abc&state=xyz")
+
+    assert exc.value.code == "invalid_response"
+    mock_tx_store.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_access_token_raises_in_enterprise_connect():
+    client = _make_ec_client()
+    with pytest.raises(EnterpriseConnectError) as exc:
+        await client.get_access_token()
+    assert exc.value.code == EnterpriseConnectErrorCode.NOT_SUPPORTED
+
+
+def test_ec_allowed_methods_set():
+    assert _EC_ALLOWED_METHODS == frozenset({
+        "start_interactive_login",
+        "start_enterprise_login",
+        "complete_interactive_login",
+        "logout",
+        "custom_token_exchange",
+        "handle_backchannel_logout",
+    })
+
+
+@pytest.mark.asyncio
+async def test_enterprise_connect_blocks_non_allowed_async_methods():
+    client = _make_ec_client()
+    for name, attr in vars(client).items():
+        if name.startswith("_") or not callable(attr) or not asyncio.iscoroutinefunction(attr):
+            continue
+        with pytest.raises(EnterpriseConnectError) as exc:
+            await attr()
+        assert exc.value.code == EnterpriseConnectErrorCode.NOT_SUPPORTED
+
+
+def test_enterprise_connect_blocks_non_allowed_sync_methods():
+    client = _make_ec_client()
+    for name, attr in vars(client).items():
+        if name.startswith("_") or not callable(attr) or asyncio.iscoroutinefunction(attr):
+            continue
+        with pytest.raises(EnterpriseConnectError) as exc:
+            attr()
+        assert exc.value.code == EnterpriseConnectErrorCode.NOT_SUPPORTED
+
+
+@pytest.mark.parametrize("property_name", ["mfa", "passwordless"])
+def test_enterprise_connect_blocks_property_access(property_name):
+    client = _make_ec_client()
+    with pytest.raises(EnterpriseConnectError) as exc:
+        getattr(client, property_name)
+    assert exc.value.code == EnterpriseConnectErrorCode.NOT_SUPPORTED
+
+
+def test_non_ec_client_has_no_method_stubs():
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        secret="some-secret",
+        transaction_store=AsyncMock(),
+        state_store=AsyncMock(),
+    )
+    public_callables = {
+        name for name, attr in vars(client).items()
+        if not name.startswith("_") and callable(attr)
+    }
+    assert not public_callables
+    assert client.mfa is not None
+    assert client.passwordless is not None
+
+
+@pytest.mark.asyncio
+async def test_handle_backchannel_logout_is_noop_in_enterprise_connect():
+    client = _make_ec_client()
+    assert await client.handle_backchannel_logout("") is None
+
+
+@pytest.mark.asyncio
+async def test_logout_without_state_store_does_not_crash_in_enterprise_connect():
+    client = _make_ec_client()
+    with pytest.warns(UserWarning, match="federated=True"):
+        url = await client.logout(LogoutOptions(return_to="https://app.example/login"))
+    assert url.startswith("https://auth0.local/v2/logout")
+    assert "returnTo=https" in url
+
+
+@pytest.mark.asyncio
+async def test_logout_federated_appends_flag():
+    client = _make_ec_client()
+    url = await client.logout(LogoutOptions(return_to="https://app.example/login", federated=True))
+    assert "federated=true" in url
+
+
+@pytest.mark.asyncio
+async def test_logout_warns_in_enterprise_connect_without_federated():
+    client = _make_ec_client()
+    with pytest.warns(UserWarning, match="federated=True"):
+        await client.logout(LogoutOptions(return_to="https://app.example/login"))
+
+
+@pytest.mark.asyncio
+async def test_logout_no_warn_in_enterprise_connect_with_federated():
+    client = _make_ec_client()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        await client.logout(LogoutOptions(return_to="https://app.example/login", federated=True))
+
+
+@pytest.mark.asyncio
+async def test_logout_non_federated_omits_flag():
+    mock_state_store = AsyncMock()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        secret="some-secret",
+        transaction_store=AsyncMock(),
+        state_store=mock_state_store,
+    )
+    url = await client.logout(LogoutOptions(return_to="https://app.example/login"))
+    assert "federated" not in url
+
+
+@pytest.mark.asyncio
+async def test_mtls_rejects_client_secret():
+    with pytest.raises(ConfigurationError):
+        ServerClient(
+            domain="auth0.local",
+            client_id="<client_id>",
+            client_secret="<client_secret>",
+            use_mtls=True,
+            ssl_context=_dummy_ssl_context(),
+            secret="<secret>",
+        )
+
+
+@pytest.mark.asyncio
+async def test_mtls_rejects_client_assertion_signing_key():
+    with pytest.raises(ConfigurationError):
+        ServerClient(
+            domain="auth0.local",
+            client_id="<client_id>",
+            client_assertion_signing_key="<key>",
+            use_mtls=True,
+            ssl_context=_dummy_ssl_context(),
+            secret="<secret>",
+        )
+
+
+@pytest.mark.asyncio
+async def test_mtls_happy_path_constructs():
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=_dummy_ssl_context(),
+        secret="<secret>",
+    )
+    assert client._use_mtls is True
+    assert client._ssl_context is not None
+
+
+@pytest.mark.asyncio
+async def test_mtls_oauth_client_constructed_with_no_credential_and_ssl_context(mocker):
+    ctx = _dummy_ssl_context()
+    spy = mocker.patch("auth0_server_python.auth_server.server_client.AsyncOAuth2Client")
+    ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ctx,
+        secret="<secret>",
+    )
+    _, kwargs = spy.call_args
+    assert kwargs.get("client_secret") is None
+    assert kwargs.get("verify") is ctx
+
+
+@pytest.mark.asyncio
+async def test_mtls_get_http_client_passes_ssl_context(mocker):
+    ctx = _dummy_ssl_context()
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=ctx,
+        secret="<secret>",
+    )
+    spy = mocker.patch("auth0_server_python.auth_server.server_client.httpx.AsyncClient")
+    client._get_http_client()
+    _, kwargs = spy.call_args
+    assert kwargs.get("verify") is ctx
+
+
+def _mtls_client():
+    return ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        use_mtls=True,
+        ssl_context=_dummy_ssl_context(),
+        secret="<secret>",
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_token_endpoint_uses_alias_under_mtls():
+    client = _mtls_client()
+    metadata = {
+        "token_endpoint": "https://auth0.local/oauth/token",
+        "mtls_endpoint_aliases": {"token_endpoint": "https://mtls.auth0.local/oauth/token"},
+    }
+    assert client._resolve_token_endpoint(metadata) == "https://mtls.auth0.local/oauth/token"
+
+
+@pytest.mark.asyncio
+async def test_resolve_token_endpoint_raises_when_alias_missing():
+    client = _mtls_client()
+    with pytest.raises(ConfigurationError):
+        client._resolve_token_endpoint({"token_endpoint": "https://auth0.local/oauth/token"})
+
+
+@pytest.mark.asyncio
+async def test_resolve_token_endpoint_standard_when_not_mtls():
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        secret="<secret>",
+    )
+    metadata = {"token_endpoint": "https://auth0.local/oauth/token"}
+    assert client._resolve_token_endpoint(metadata) == "https://auth0.local/oauth/token"
+
+
+def test_resolve_par_endpoint_uses_alias_under_mtls():
+    client = _mtls_client()
+    metadata = {
+        "pushed_authorization_request_endpoint": "https://auth0.local/oauth/par",
+        "mtls_endpoint_aliases": {"pushed_authorization_request_endpoint": "https://mtls.auth0.local/oauth/par"},
+    }
+    assert client._resolve_par_endpoint(metadata) == "https://mtls.auth0.local/oauth/par"
+
+
+def test_resolve_par_endpoint_raises_when_mtls_alias_missing():
+    client = _mtls_client()
+    with pytest.raises(ConfigurationError):
+        client._resolve_par_endpoint({"pushed_authorization_request_endpoint": "https://auth0.local/oauth/par"})
+
+
+def test_resolve_par_endpoint_standard_when_not_mtls():
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        secret="<secret>",
+    )
+    metadata = {"pushed_authorization_request_endpoint": "https://auth0.local/oauth/par"}
+    assert client._resolve_par_endpoint(metadata) == "https://auth0.local/oauth/par"
+
+
+@pytest.mark.asyncio
+async def test_apply_client_auth_mtls_returns_none_and_strips_creds():
+    client = _mtls_client()
+    params = {"grant_type": "refresh_token", "client_secret": "leaked", "client_assertion": "x"}
+    result = client._apply_client_authentication(params, "https://auth0.local/")
+    assert result is None
+    assert "client_secret" not in params
+    assert "client_assertion" not in params
+    assert "client_assertion_type" not in params
+
+
+def _make_access_token(cnf=None):
+    payload = {"sub": "user123"}
+    if cnf is not None:
+        payload["cnf"] = cnf
+    return jwt.encode(payload, "test-secret", algorithm="HS256")
+
+
+def test_warn_if_not_cert_bound_warns_when_cnf_absent(mocker):
+    client = _mtls_client()
+    mock_logger = mocker.patch("auth0_server_python.auth_server.server_client.logger")
+    client._warn_if_not_cert_bound({"access_token": _make_access_token()})
+    mock_logger.warning.assert_called_once()
+
+
+def test_warn_if_not_cert_bound_no_warn_when_cert_bound(mocker):
+    client = _mtls_client()
+    mock_logger = mocker.patch("auth0_server_python.auth_server.server_client.logger")
+    client._warn_if_not_cert_bound({"access_token": _make_access_token(cnf={"x5t#S256": "abc123"})})
+    mock_logger.warning.assert_not_called()
+
+
+def test_warn_if_not_cert_bound_silent_on_opaque_token(mocker):
+    client = _mtls_client()
+    mock_logger = mocker.patch("auth0_server_python.auth_server.server_client.logger")
+    client._warn_if_not_cert_bound({"access_token": "opaque-token"})
+    mock_logger.warning.assert_not_called()
+
+
+def test_warn_if_not_cert_bound_silent_when_no_access_token(mocker):
+    client = _mtls_client()
+    mock_logger = mocker.patch("auth0_server_python.auth_server.server_client.logger")
+    client._warn_if_not_cert_bound({})
+    mock_logger.warning.assert_not_called()
+

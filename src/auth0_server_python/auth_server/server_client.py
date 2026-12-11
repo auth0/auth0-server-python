@@ -5,7 +5,10 @@ Handles authentication flows, token management, and user sessions.
 
 import asyncio
 import json
+import logging
+import ssl
 import time
+import warnings
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar, Union
 
@@ -19,9 +22,19 @@ from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from pydantic import ValidationError
 
+from auth0_server_python.auth_schemes.client_assertion import (
+    CLIENT_ASSERTION_TYPE,
+    build_client_assertion,
+    validate_client_assertion_key,
+)
 from auth0_server_python.auth_schemes.dpop_auth import make_dpop_proof_for_token_endpoint
-from auth0_server_python.auth_server.mfa_client import MfaClient
+from auth0_server_python.auth_server.anonymous import AnonymousClient
+from auth0_server_python.auth_server.mfa_client import DEFAULT_MFA_TOKEN_TTL, MfaClient
 from auth0_server_python.auth_server.my_account_client import MyAccountClient
+from auth0_server_python.auth_server.passwordless_client import (
+    FORWARDED_FOR_HEADER,
+    PasswordlessClient,
+)
 from auth0_server_python.auth_types import (
     CompleteConnectAccountRequest,
     CompleteConnectAccountResponse,
@@ -35,13 +48,16 @@ from auth0_server_python.auth_types import (
     LogoutOptions,
     LogoutTokenClaims,
     MfaRequirements,
+    MfaVerifyResponse,
     PasskeyAuthResponse,
+    PasskeyDeliveryMethod,
     PasskeyLoginChallengeResponse,
     PasskeyLoginResult,
     PasskeySignupChallengeResponse,
     PasskeyTokenResponse,
     PasskeyUserProfile,
     SessionTransferTokenResult,
+    StartEnterpriseLoginOptions,
     StartInteractiveLoginOptions,
     StateData,
     TokenExchangeResponse,
@@ -60,9 +76,12 @@ from auth0_server_python.error import (
     CustomTokenExchangeError,
     CustomTokenExchangeErrorCode,
     DomainResolverError,
+    EnterpriseConnectError,
+    EnterpriseConnectErrorCode,
     InvalidArgumentError,
     IssuerValidationError,
     MfaRequiredError,
+    MfaVerifyError,
     MissingRequiredArgumentError,
     MissingTransactionError,
     OrganizationTokenValidationError,
@@ -85,13 +104,36 @@ TStoreOptions = TypeVar('TStoreOptions')
 # redirect_uri is intentionally excluded — in MCD mode it is built
 # dynamically from the resolved domain at login time.
 INTERNAL_AUTHORIZE_PARAMS = ["client_id", "response_type",
-                             "code_challenge", "code_challenge_method", "state", "nonce", "scope"]
+                             "code_challenge", "code_challenge_method", "state", "nonce", "scope",
+                             "session_token", "anon_transfer_token"]
 
 # issued_token_type URN for a Session Transfer Token (STT).
 SESSION_TRANSFER_TOKEN_TYPE = "urn:auth0:params:oauth:token-type:session_transfer_token"
 
 # actor_token_type URN when the actor is sourced from the agent session's ID token.
 ID_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:id_token"
+
+logger = logging.getLogger(__name__)
+
+# WebFinger rel identifying an OIDC issuer, per the OIDC Discovery spec.
+WEBFINGER_ISSUER_REL = "http://openid.net/specs/connect/1.0/issuer"
+# TTLs for the Enterprise Connect discovery cache. A managed domain rarely
+# flips to unmanaged, so a positive result is held longer than a negative one.
+WEBFINGER_CACHE_TTL_FOUND = 60
+WEBFINGER_CACHE_TTL_NOT_FOUND = 15
+WEBFINGER_CACHE_MAX_ENTRIES = 1000
+
+# Public methods available on an Enterprise Connect client. Every other public
+# callable is replaced with a throwing stub at construction time so new methods
+# added to ServerClient are blocked in EC mode by default (fail-closed).
+_EC_ALLOWED_METHODS: frozenset[str] = frozenset({
+    "start_interactive_login",
+    "start_enterprise_login",
+    "complete_interactive_login",
+    "logout",
+    "custom_token_exchange",
+    "handle_backchannel_logout",
+})
 
 
 class ServerClient(Generic[TStoreOptions]):
@@ -103,6 +145,7 @@ class ServerClient(Generic[TStoreOptions]):
     GRANT_TYPE_PASSKEY = "urn:okta:params:oauth:grant-type:webauthn"
     PASSKEY_REGISTER_PATH = "/passkey/register"
     PASSKEY_CHALLENGE_PATH = "/passkey/challenge"
+    PASSKEY_VERIFICATION_IDENTIFIERS = ("email", "phone")
 
     # ============================================================================
     # INITIALIZATION
@@ -113,15 +156,23 @@ class ServerClient(Generic[TStoreOptions]):
         domain: Union[str, Callable[[Optional[dict[str, Any]]], str]] = None,
         client_id: str = None,
         client_secret: str = None,
+        client_assertion_signing_key: Optional[str] = None,
+        client_assertion_signing_alg: Optional[str] = None,
         redirect_uri: Optional[str] = None,
         secret: str = None,
         transaction_store=None,
         state_store=None,
+        anonymous_store=None,
         transaction_identifier: str = "_a0_tx",
         state_identifier: str = "_a0_session",
         authorization_params: Optional[dict[str, Any]] = None,
         pushed_authorization_requests: bool = False,
         organization: Optional[str] = None,
+        mfa_token_ttl: int = DEFAULT_MFA_TOKEN_TTL,
+        enterprise_connect: bool = False,
+        use_mtls: bool = False,
+        ssl_context: Optional[ssl.SSLContext] = None,
+        clear_anonymous_session_on_login: bool = True,
     ):
         """
         Initialize the Auth0 server client.
@@ -130,10 +181,19 @@ class ServerClient(Generic[TStoreOptions]):
             domain: Auth0 domain - either a static string (e.g., 'tenant.auth0.com') or a callable that resolves domain dynamically.
             client_id: Auth0 client ID
             client_secret: Auth0 client secret
+            client_assertion_signing_key: Private key (PKCS8 PEM) for private_key_jwt client authentication. When set, token requests authenticate with a signed client assertion instead of the client secret.
+            client_assertion_signing_alg: Signing algorithm for the client assertion (defaults to "RS256").
             redirect_uri: Default redirect URI for authentication
             secret: Secret used for encryption
             transaction_store: Custom transaction store (defaults to MemoryTransactionStore)
             state_store: Custom state store (defaults to MemoryStateStore)
+            anonymous_store: Store for anonymous session state (server_client.anonymous.*).
+                Must be a distinct store *instance* from state_store, not merely a
+                different identifier. On a store where the identifier is used only
+                as an encryption salt rather than a location key, writing anonymous
+                state through state_store would silently overwrite the authenticated
+                session cookie. When omitted, the `.anonymous` sub-client fails
+                closed on first use rather than sharing state_store implicitly.
             transaction_identifier: Identifier for transaction data
             state_identifier: Identifier for state data
             authorization_params: Default parameters for authorization requests
@@ -141,6 +201,28 @@ class ServerClient(Generic[TStoreOptions]):
             organization: Default organization for all login flows from this client.
                 Can be an org ID (e.g. 'org_abc123') or an org name (e.g. 'acme-corp').
                 Per-login values passed in StartInteractiveLoginOptions always override this.
+            mfa_token_ttl: Seconds an encrypted MFA token remains valid before
+                `mfa.verify()`/`mfa.challenge_authenticator()` reject it as expired.
+                Defaults to 300 (5 minutes). Increase for authenticator flows that
+                need more time (e.g. OOB push approval on a slow connection).
+            enterprise_connect: Opt into Enterprise Connect mode, where Auth0 acts
+                as a pure SSO relay and the integrator's app owns the session. The
+                SDK persists no session and issues no refresh token. Off by default.
+            use_mtls: Enable mTLS (RFC 8705) client authentication. When True, the
+                client certificate in ssl_context is the sole credential - no
+                client_secret or client_assertion is sent in the request body.
+            ssl_context: TLS context carrying the client certificate and key.
+                Required when use_mtls=True. Build with ssl.create_default_context()
+                and load_cert_chain().
+            clear_anonymous_session_on_login: When True and an anonymous_store is
+                configured, the anonymous session is cleared via anonymous.logout()
+                after a successful interactive login (complete_interactive_login).
+                Defaults to True. Set to False to keep the anonymous session active
+                across the login boundary. A failure clearing the anonymous session
+                never fails the login.
+
+        Raises:
+            ConfigurationError: If `mfa_token_ttl` is not a positive number of seconds.
         """
         if not secret:
             raise MissingRequiredArgumentError("secret")
@@ -169,17 +251,58 @@ class ServerClient(Generic[TStoreOptions]):
             self._domain = domain_str
             self._domain_resolver = None
 
+        self._use_mtls = use_mtls
+        self._ssl_context = ssl_context
+        if use_mtls:
+            if ssl_context is None:
+                raise ConfigurationError(
+                    "ssl_context is required when use_mtls=True. Create an ssl.SSLContext "
+                    "and call load_cert_chain() to load the client certificate."
+                )
+            if client_secret:
+                raise ConfigurationError(
+                    "use_mtls cannot be combined with client_secret. The client "
+                    "certificate is the sole credential under mTLS."
+                )
+            if client_assertion_signing_key:
+                raise ConfigurationError(
+                    "use_mtls cannot be combined with client_assertion_signing_key. "
+                    "The client certificate is the sole credential under mTLS."
+                )
+            if anonymous_store is not None:
+                raise ConfigurationError(
+                    "Anonymous Sessions do not support mTLS. The AnonymousClient has no "
+                    "client-certificate credential path."
+                )
+
         self._client_id = client_id
         self._client_secret = client_secret
+        self._client_assertion_signing_key = client_assertion_signing_key
+        self._client_assertion_signing_alg = client_assertion_signing_alg or "RS256"
+        if client_assertion_signing_key:
+            validate_client_assertion_key(
+                client_assertion_signing_key, self._client_assertion_signing_alg
+            )
         self._redirect_uri = redirect_uri
         self._secret = secret
         self._default_authorization_params = authorization_params or {}
         self._pushed_authorization_requests = pushed_authorization_requests  # store the flag
         self._organization = organization
+        self._enterprise_connect = enterprise_connect
+        self._clear_anonymous_session_on_login = clear_anonymous_session_on_login
+        self._webfinger_cache: OrderedDict[str, dict] = OrderedDict()
+
+        if anonymous_store is not None and anonymous_store is state_store:
+            raise ConfigurationError(
+                "anonymous_store must be a distinct store instance from state_store. "
+                "Passing the same instance causes anonymous and authenticated session "
+                "data to share the same storage slot, leading to silent overwrites."
+            )
 
         # Initialize stores
         self._transaction_store = transaction_store
         self._state_store = state_store
+        self._anonymous_store = anonymous_store
         self._transaction_identifier = transaction_identifier
         self._state_identifier = state_identifier
 
@@ -187,15 +310,18 @@ class ServerClient(Generic[TStoreOptions]):
         self._telemetry = Telemetry.default()
         self._telemetry_headers = self._telemetry.headers
 
-        # Initialize OAuth client
+        # A signing key takes precedence, so the secret is withheld to keep client auth single.
         self._oauth = AsyncOAuth2Client(
             client_id=client_id,
-            client_secret=client_secret,
+            client_secret=None if client_assertion_signing_key else client_secret,
             headers=self._telemetry_headers,
+            **({"verify": self._ssl_context} if self._use_mtls else {}),
         )
 
         self._my_account_client = MyAccountClient(
-            domain=domain, headers=self._telemetry_headers
+            domain=domain,
+            headers=self._telemetry_headers,
+            **({"ssl_context": self._ssl_context} if self._use_mtls else {}),
         )
 
         # Unified cache for OIDC metadata and JWKS per domain (LRU eviction + TTL)
@@ -212,12 +338,179 @@ class ServerClient(Generic[TStoreOptions]):
             state_store=self._state_store,
             state_identifier=self._state_identifier,
             headers=self._telemetry_headers,
+            session_establisher=self._establish_session_from_mfa_verify_response,
+            mfa_token_ttl=mfa_token_ttl,
+            apply_client_authentication=self._apply_client_authentication,
+            use_mtls=self._use_mtls,
+            ssl_context=self._ssl_context,
+            token_endpoint_resolver=self._resolve_mfa_token_endpoint if self._use_mtls else None,
         )
+
+        # Its own store, never self._state_store, so anonymous state stays isolated.
+        self._anonymous_client = AnonymousClient(
+            domain=domain,
+            client_id=self._client_id,
+            client_secret=self._client_secret,
+            anonymous_store=self._anonymous_store,
+            default_audience=self._default_authorization_params.get("audience"),
+            default_scope=self._default_authorization_params.get("scope")
+            if isinstance(self._default_authorization_params.get("scope"), str)
+            else None,
+            headers=self._telemetry_headers,
+            client_assertion_signing_key=self._client_assertion_signing_key,
+            client_assertion_signing_alg=self._client_assertion_signing_alg,
+        )
+        self._passwordless_client = PasswordlessClient(self)
+
+        if enterprise_connect:
+            self._warn_on_enterprise_connect_config()
+            self._apply_enterprise_connect_restrictions()
+
+    def _warn_on_enterprise_connect_config(self) -> None:
+        """
+        Warn when Enterprise Connect is combined with settings it ignores.
+
+        Enterprise Connect issues no refresh token and resolves the organization
+        from the login email at Auth0, so a requested `offline_access` scope or a
+        static `organization` is misleading configuration rather than an error.
+        """
+        default_scope = str(self._default_authorization_params.get("scope", ""))
+        if "offline_access" in default_scope.split():
+            warnings.warn(
+                "enterprise_connect is enabled but 'offline_access' is in the default "
+                "scope. Enterprise Connect issues no refresh token, so it has no effect.",
+                stacklevel=2,
+            )
+        if self._organization:
+            warnings.warn(
+                "enterprise_connect is enabled but a static 'organization' is set. "
+                "Enterprise Connect resolves the organization from the login email at "
+                "Auth0, so the static value is ignored for enterprise logins.",
+                stacklevel=2,
+            )
+
+    def _apply_enterprise_connect_restrictions(self) -> None:
+        for name in dir(type(self)):
+            if name.startswith("_"):
+                continue
+            cls_attr = getattr(type(self), name, None)
+            if cls_attr is None or isinstance(cls_attr, property):
+                continue
+            if not callable(cls_attr) or name in _EC_ALLOWED_METHODS:
+                continue
+            _n = name
+            if asyncio.iscoroutinefunction(cls_attr):
+                async def _stub(*args, _method=_n, **kwargs):
+                    raise EnterpriseConnectError(
+                        EnterpriseConnectErrorCode.NOT_SUPPORTED,
+                        f"{_method} is not supported in Enterprise Connect mode.",
+                    )
+                setattr(self, name, _stub)
+            else:
+                def _stub(*args, _method=_n, **kwargs):
+                    raise EnterpriseConnectError(
+                        EnterpriseConnectErrorCode.NOT_SUPPORTED,
+                        f"{_method} is not supported in Enterprise Connect mode.",
+                    )
+                setattr(self, name, _stub)
 
     def _get_http_client(self, **kwargs) -> httpx.AsyncClient:
         """Return an httpx.AsyncClient with telemetry headers injected."""
         headers = {**kwargs.pop("headers", {}), **self._telemetry_headers}
+        if self._use_mtls and "verify" not in kwargs:
+            kwargs["verify"] = self._ssl_context
         return httpx.AsyncClient(headers=headers, **kwargs)
+
+    async def _resolve_mfa_token_endpoint(self, store_options) -> str:
+        """Resolve the token endpoint for MfaClient, applying the mTLS alias when enabled."""
+        domain = await self._resolve_current_domain(store_options)
+        metadata = await self._get_oidc_metadata_cached(domain)
+        return self._resolve_token_endpoint(metadata)
+
+    def _resolve_token_endpoint(self, metadata: dict) -> Optional[str]:
+        """Return the token endpoint, routed to the mTLS alias when mTLS is enabled.
+
+        Returns:
+            The token endpoint URL, or None if not present and mTLS is not enabled.
+
+        Raises:
+            ConfigurationError: If mTLS is enabled but the discovery document does not
+                advertise mtls_endpoint_aliases.token_endpoint.
+        """
+        if self._use_mtls:
+            aliases = metadata.get("mtls_endpoint_aliases") or {}
+            endpoint = aliases.get("token_endpoint")
+            if not endpoint:
+                raise ConfigurationError(
+                    "use_mtls is enabled but the authorization server discovery document "
+                    "does not advertise mtls_endpoint_aliases.token_endpoint. Ensure mTLS "
+                    "endpoint aliases are enabled on your Auth0 tenant."
+                )
+            return endpoint
+        return metadata.get("token_endpoint")
+
+    def _resolve_par_endpoint(self, metadata: dict) -> Optional[str]:
+        """Return the PAR endpoint, routed to the mTLS alias when mTLS is enabled.
+
+        Under mTLS, raises ConfigurationError immediately if the alias is absent.
+        Under standard auth, returns None if the endpoint is missing (caller's guard handles it).
+        """
+        if self._use_mtls:
+            aliases = metadata.get("mtls_endpoint_aliases") or {}
+            endpoint = aliases.get("pushed_authorization_request_endpoint")
+            if not endpoint:
+                raise ConfigurationError(
+                    "use_mtls is enabled but the authorization server discovery document "
+                    "does not advertise mtls_endpoint_aliases.pushed_authorization_request_endpoint. "
+                    "Ensure mTLS endpoint aliases are enabled on your Auth0 tenant."
+                )
+            return endpoint
+        return metadata.get("pushed_authorization_request_endpoint")
+
+    def _apply_client_authentication(
+        self, params: dict, issuer: str, in_body: bool = False
+    ) -> Optional[tuple[str, str]]:
+        """
+        Apply client authentication to an outgoing token request.
+
+        Args:
+            params: The outgoing token request body. Any caller-supplied client-auth keys are removed, then the client assertion is added (or the client secret when in_body is True).
+            issuer: The authorization server issuer identifier, used as the assertion audience.
+            in_body: When True, place the client secret in params instead of returning it for HTTP basic auth (for endpoints that authenticate the client in the request body).
+
+        Returns:
+            The (client_id, client_secret) tuple for HTTP basic auth, or None when the client was authenticated in params.
+
+        Raises:
+            ConfigurationError: If neither client_secret nor client_assertion_signing_key is configured.
+        """
+        for reserved in ("client_secret", "client_assertion", "client_assertion_type"):
+            params.pop(reserved, None)
+
+        if self._use_mtls:
+            # The client certificate presented in the TLS handshake is the sole
+            # credential. No body credential or HTTP basic auth is sent.
+            return None
+
+        if self._client_assertion_signing_key:
+            params["client_assertion"] = build_client_assertion(
+                self._client_assertion_signing_key,
+                self._client_id,
+                issuer,
+                self._client_assertion_signing_alg,
+            )
+            params["client_assertion_type"] = CLIENT_ASSERTION_TYPE
+            return None
+
+        if self._client_secret:
+            if in_body:
+                params["client_secret"] = self._client_secret
+                return None
+            return (self._client_id, self._client_secret)
+
+        raise ConfigurationError(
+            "Client authentication is not configured. Provide either client_secret or client_assertion_signing_key."
+        )
 
     def _normalize_url(self, value: str) -> str:
         """
@@ -466,6 +759,26 @@ class ServerClient(Generic[TStoreOptions]):
 
         return jwks
 
+    def _warn_if_not_cert_bound(self, token_response: dict) -> None:
+        """Warn if the access token lacks a cnf.x5t#S256 claim."""
+        access_token = token_response.get("access_token")
+        if not access_token:
+            return
+        try:
+            claims = jwt.decode(
+                access_token,
+                options={"verify_signature": False},
+            )
+        except jwt.InvalidTokenError:
+            return  # opaque or unparseable token - nothing to assert
+        cnf = claims.get("cnf") if isinstance(claims, dict) else None
+        if not (isinstance(cnf, dict) and cnf.get("x5t#S256")):
+            logger.warning(
+                "mTLS is enabled but the access token does not contain a cnf.x5t#S256 "
+                "claim. The token is not certificate-bound. Configure Token "
+                "Sender-Constraining (mTLS) on the API resource server."
+            )
+
     # ============================================================================
     # INTERACTIVE LOGIN FLOW
     # Handles browser-based authentication using the Authorization Code flow
@@ -486,6 +799,9 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             Authorization URL to redirect the user to
+
+        Raises:
+            ConfigurationError: If no client authentication is configured.
         """
         options = options or StartInteractiveLoginOptions()
 
@@ -534,7 +850,11 @@ class ServerClient(Generic[TStoreOptions]):
         auth_params["scope"] = merged_scope
 
         # Typed org/invitation fields win over anything already in auth_params from authorization_params.
-        resolved_org = options.organization or self._organization
+        # In Enterprise Connect the org is resolved from the login email at Auth0, so the
+        # static client-level organization is never auto-applied - only an explicit per-login value.
+        resolved_org = options.organization
+        if not resolved_org and not self._enterprise_connect:
+            resolved_org = self._organization
         if resolved_org and not resolved_org.strip():
             raise InvalidArgumentError("organization", "organization must not be blank")
         if resolved_org:
@@ -542,6 +862,15 @@ class ServerClient(Generic[TStoreOptions]):
 
         if options.invitation:
             auth_params["invitation"] = options.invitation
+
+        # Pops close the session-fixation vector from constructor-seeded defaults.
+        auth_params.pop("session_token", None)
+        auth_params.pop("anon_transfer_token", None)
+        anon_transfer_token = await self._anonymous_client.exchange_transfer_token_for_injection(
+            origin_domain, store_options
+        )
+        if anon_transfer_token:
+            auth_params["anon_transfer_token"] = anon_transfer_token
 
         # Build the transaction data to store with domain
         transaction_data = TransactionData(
@@ -564,19 +893,22 @@ class ServerClient(Generic[TStoreOptions]):
         self._oauth.metadata = metadata
         # If PAR is enabled, use the PAR endpoint
         if self._pushed_authorization_requests:
-            par_endpoint = self._oauth.metadata.get(
-                "pushed_authorization_request_endpoint")
+            par_endpoint = self._resolve_par_endpoint(self._oauth.metadata)
             if not par_endpoint:
                 raise ApiError(
                     "configuration_error", "PAR is enabled but pushed_authorization_request_endpoint is missing in metadata")
 
             auth_params["client_id"] = self._client_id
+            # authlib supplies response_type on the non-PAR path, but the PAR post is built by hand.
+            auth_params["response_type"] = "code"
+            issuer = metadata.get("issuer") or f"https://{origin_domain}/"
+            client_auth = self._apply_client_authentication(auth_params, issuer)
             # Post the auth_params to the PAR endpoint
             async with self._get_http_client() as client:
                 par_response = await client.post(
                     par_endpoint,
                     data=auth_params,
-                    auth=(self._client_id, self._client_secret)
+                    auth=client_auth
                 )
                 if par_response.status_code not in (200, 201):
                     error_data = par_response.json()
@@ -624,6 +956,9 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             Dictionary containing session data and app state
+
+        Raises:
+            ConfigurationError: If no client authentication is configured.
         """
         # Parse the URL to get query parameters
         parsed_url = urlparse(url)
@@ -663,18 +998,31 @@ class ServerClient(Generic[TStoreOptions]):
         # Exchange the code for tokens
         # Use redirect_uri from transaction if available, otherwise fall back to default
         token_redirect_uri = transaction_data.redirect_uri or self._redirect_uri
+
+        # client_secret is applied by self._oauth. private_key_jwt is passed to fetch_token as params.
+        client_auth_params: dict = {}
+        self._apply_client_authentication(
+            client_auth_params, origin_issuer or f"https://{origin_domain}/"
+        )
+
         try:
-            token_endpoint = self._oauth.metadata["token_endpoint"]
+            token_endpoint = self._resolve_token_endpoint(self._oauth.metadata)
+            if not token_endpoint:
+                raise ApiError("configuration_error", "Token endpoint missing in OIDC metadata")
             token_response = await self._oauth.fetch_token(
                 token_endpoint,
                 code=code,
                 code_verifier=transaction_data.code_verifier,
                 redirect_uri=token_redirect_uri,
+                **client_auth_params,
             )
         except OAuthError as e:
             # Raise a custom error (or handle it as appropriate)
             raise ApiError(
                 "token_error", f"Token exchange failed: {str(e)}", e)
+
+        if self._use_mtls:
+            self._warn_if_not_cert_bound(token_response)
 
         # Use the userinfo field from the token_response for user claims
         user_info = token_response.get("userinfo")
@@ -684,6 +1032,7 @@ class ServerClient(Generic[TStoreOptions]):
         # ID token `iat`, used to detect a ceiling that is already past at login.
         issued_at = None
         id_token = token_response.get("id_token")
+        id_token_claims = None
 
         expected_org = transaction_data.organization
 
@@ -726,6 +1075,7 @@ class ServerClient(Generic[TStoreOptions]):
                     validate_org_claims(claims, expected_org)
 
                 user_claims = UserClaims.parse_obj(claims)
+                id_token_claims = claims
                 session_expires_at = user_claims.session_expiry
                 issued_at = claims.get("iat")
             except ValueError as e:
@@ -756,55 +1106,261 @@ class ServerClient(Generic[TStoreOptions]):
                 )
 
 
-        # Refuse to persist a session whose ceiling is already in the past.
-        if State.is_session_ceiling_in_past(session_expires_at, issued_at):
+        if self._enterprise_connect:
+            return await self._complete_enterprise_login(
+                transaction_identifier=transaction_identifier,
+                transaction_data=transaction_data,
+                token_response=token_response,
+                user_claims=user_claims,
+                id_token=id_token,
+                origin_domain=origin_domain,
+                store_options=store_options,
+            )
+
+        try:
+            state_data = await self._persist_session_from_token_response(
+                token_response=token_response,
+                user_claims=user_claims,
+                origin_domain=origin_domain,
+                audience=transaction_data.audience,
+                session_expires_at=session_expires_at,
+                issued_at=issued_at,
+                id_token_claims=id_token_claims,
+                user_info=user_info if isinstance(user_info, dict) else None,
+                store_options=store_options,
+            )
+        except SessionExpiredError:
             await self._transaction_store.delete(transaction_identifier, options=store_options)
-            raise SessionExpiredError()
-
-        # Build a token set using the token response data
-        token_set = TokenSet(
-            audience=transaction_data.audience or self.DEFAULT_AUDIENCE_STATE_KEY,
-            access_token=token_response.get("access_token", ""),
-            scope=token_response.get("scope", ""),
-            expires_at=int(time.time()) +
-            token_response.get("expires_in", 3600)
-        )
-
-        # Generate a session id (sid) from token_response or transaction data, or create a new one
-        sid = user_info.get(
-            "sid") if user_info and "sid" in user_info else PKCE.generate_random_string(32)
-
-        # Construct state data to represent the session
-        state_data = StateData(
-            user=user_claims,
-            id_token=token_response.get("id_token"),
-            # might be None if not provided
-            refresh_token=token_response.get("refresh_token"),
-            token_sets=[token_set],
-            domain=origin_domain,
-            internal={
-                "sid": sid,
-                "created_at": int(time.time()),
-                "session_expires_at": session_expires_at
-            }
-        )
-
-        # Store the state data in the state store using store_options (Response required)
-        await self._state_store.set(self._state_identifier, state_data, options=store_options)
+            raise
 
         # Clean up transaction data after successful login
         await self._transaction_store.delete(transaction_identifier, options=store_options)
+        await self._clear_anonymous_session_after_login(store_options)
 
         result = {"state_data": state_data.dict()}
         if transaction_data.app_state:
             result["app_state"] = transaction_data.app_state
 
-        # For RAR
         authorization_details = token_response.get("authorization_details")
         if authorization_details:
             result["authorization_details"] = authorization_details
 
         return result
+
+    async def _persist_session_from_token_response(
+        self,
+        token_response: dict[str, Any],
+        user_claims: "UserClaims",
+        origin_domain: str,
+        audience: Optional[str],
+        session_expires_at: Optional[int],
+        issued_at: Optional[int],
+        id_token_claims: Optional[dict[str, Any]] = None,
+        user_info: Optional[dict[str, Any]] = None,
+        store_options: Optional[dict[str, Any]] = None,
+    ) -> StateData:
+        """
+        Build and persist a session ``StateData`` from a token endpoint response.
+
+        Args:
+            token_response: The token endpoint response.
+            user_claims: Claims parsed from the verified ID token or userinfo.
+            origin_domain: Resolved Auth0 domain for the session.
+            audience: Audience for the persisted token set, or None.
+            session_expires_at: IPSIE session-expiry ceiling (Unix seconds), or None.
+            issued_at: ID token ``iat``, used to reject an already-past ceiling.
+            id_token_claims: Verified ID token claims, primary source of the ``sid``.
+            user_info: Userinfo claims, a fallback source of the ``sid``.
+            store_options: Options passed to the state store.
+
+        Returns:
+            The persisted ``StateData``.
+
+        Raises:
+            SessionExpiredError: If the session ceiling is already in the past.
+        """
+        if State.is_session_ceiling_in_past(session_expires_at, issued_at):
+            raise SessionExpiredError()
+
+        now = int(time.time())
+        token_set = TokenSet(
+            audience=audience or self.DEFAULT_AUDIENCE_STATE_KEY,
+            access_token=token_response.get("access_token", ""),
+            scope=token_response.get("scope", ""),
+            expires_at=now + token_response.get("expires_in", 3600),
+        )
+
+        # A random sid would make the session untargetable by back-channel logout.
+        sid = None
+        if id_token_claims and id_token_claims.get("sid"):
+            sid = id_token_claims["sid"]
+        elif user_info and user_info.get("sid"):
+            sid = user_info["sid"]
+        if not sid:
+            sid = PKCE.generate_random_string(32)
+
+        state_data = StateData(
+            user=user_claims,
+            id_token=token_response.get("id_token"),
+            refresh_token=token_response.get("refresh_token"),
+            token_sets=[token_set],
+            domain=origin_domain,
+            internal={
+                "sid": sid,
+                "created_at": now,
+                "session_expires_at": session_expires_at,
+            },
+        )
+
+        await self._state_store.set(
+            self._state_identifier, state_data, options=store_options
+        )
+        return state_data
+
+    async def _complete_enterprise_login(
+        self,
+        *,
+        transaction_identifier: str,
+        transaction_data: "TransactionData",
+        token_response: dict[str, Any],
+        user_claims: Optional["UserClaims"],
+        id_token: Optional[str],
+        origin_domain: str,
+        store_options: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """
+        Finish an Enterprise Connect login without persisting a session.
+
+        The token has already passed issuer and signature validation. Enterprise
+        Connect hands the verified claims back to the integrator, which owns the
+        session, so nothing is written to a state store and no refresh token is
+        retained. The transaction is consumed on success.
+
+        Args:
+            transaction_identifier: Store key of the login transaction to consume.
+            transaction_data: The login transaction, source of the token audience.
+            token_response: The verified token endpoint response.
+            user_claims: Claims parsed from the verified ID token or userinfo.
+            id_token: The raw ID token, returned for the integrator's own use.
+            origin_domain: Resolved Auth0 domain the login came from.
+            store_options: Options passed to the transaction store.
+
+        Returns:
+            A dict with the verified `user` claims, an access-token `token_set`,
+            the raw `id_token`, and the `domain`, plus `app_state` when present.
+
+        Raises:
+            ApiError: If the login returned no verifiable user claims.
+        """
+        if user_claims is None:
+            raise ApiError(
+                "invalid_response",
+                "Enterprise Connect login returned no verifiable user claims",
+            )
+
+        await self._transaction_store.delete(transaction_identifier, options=store_options)
+
+        now = int(time.time())
+        token_set = {
+            "audience": transaction_data.audience or self.DEFAULT_AUDIENCE_STATE_KEY,
+            "access_token": token_response.get("access_token", ""),
+            "scope": token_response.get("scope", ""),
+            "expires_at": now + token_response.get("expires_in", 3600),
+        }
+        result = {
+            "user": user_claims.dict(),
+            "token_set": token_set,
+            "id_token": id_token,
+            "domain": origin_domain,
+        }
+        if transaction_data.app_state:
+            result["app_state"] = transaction_data.app_state
+        await self._clear_anonymous_session_after_login(store_options)
+        return result
+
+    async def _establish_session_from_mfa_verify_response(
+        self,
+        *,
+        verify_response: MfaVerifyResponse,
+        audience: str,
+        scope: Optional[str],
+        store_options: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """
+        Create the initial SDK session after a first-login MFA flow completes.
+
+        Args:
+            verify_response: The final MFA verification response.
+            audience: Audience for the persisted token set.
+            scope: Scope associated with the token set, or None.
+            store_options: Options passed to the state store.
+
+        Raises:
+            MfaVerifyError: When the response has no ID token, or the ID token
+                fails signature, audience, or issuer validation.
+        """
+        token_response = verify_response.model_dump(exclude_none=True)
+        id_token = token_response.get("id_token")
+        if not id_token:
+            raise MfaVerifyError(
+                "MFA verification response did not include an ID token. Cannot create a session."
+            )
+
+        origin_domain = await self._resolve_current_domain(store_options)
+        metadata = await self._get_oidc_metadata_cached(origin_domain)
+        origin_issuer = metadata.get("issuer")
+        jwks = await self._get_jwks_cached(origin_domain, metadata)
+
+        try:
+            claims = await self._verify_and_decode_jwt(
+                id_token, jwks, audience=self._client_id
+            )
+        except ValueError as e:
+            raise MfaVerifyError(str(e)) from e
+        except jwt.InvalidAudienceError as e:
+            raise MfaVerifyError(
+                "ID token audience mismatch. Ensure your client_id is configured correctly."
+            ) from e
+        except jwt.ExpiredSignatureError as e:
+            raise MfaVerifyError(f"ID token has expired: {str(e)}") from e
+        except jwt.InvalidTokenError as e:
+            raise MfaVerifyError(f"ID token verification failed: {str(e)}") from e
+
+        token_issuer = claims.get("iss", "")
+        if self._normalize_url(token_issuer) != self._normalize_url(origin_issuer):
+            raise MfaVerifyError(
+                "ID token issuer mismatch. Ensure your Auth0 domain is configured correctly."
+            )
+
+        user_claims = UserClaims.model_validate(claims)
+        await self._persist_session_from_token_response(
+            token_response=token_response,
+            user_claims=user_claims,
+            origin_domain=origin_domain,
+            audience=audience,
+            session_expires_at=user_claims.session_expiry,
+            issued_at=claims.get("iat"),
+            id_token_claims=claims,
+            store_options=store_options,
+        )
+        await self._clear_anonymous_session_after_login(store_options)
+
+    async def _clear_anonymous_session_after_login(
+        self, store_options: Optional[dict[str, Any]] = None
+    ) -> None:
+        """Clear the anonymous session after a successful interactive login.
+
+        Args:
+            store_options: Options passed to the anonymous store.
+        """
+        if not self._clear_anonymous_session_on_login:
+            return
+        if self._anonymous_store is None:
+            return
+        try:
+            await self._anonymous_client.logout(store_options)
+        except Exception:  # must not prevent login from completing  # noqa: S110
+            pass
 
     # ============================================================================
     # USER SESSION MANAGEMENT
@@ -837,6 +1393,9 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             The user, or None if no user found in the store.
+
+        Raises:
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         state_data = await self._state_store.get(self._state_identifier, store_options)
 
@@ -870,6 +1429,9 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             The session, or None if no session found in the store.
+
+        Raises:
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         state_data = await self._state_store.get(self._state_identifier, store_options)
 
@@ -903,24 +1465,42 @@ class ServerClient(Generic[TStoreOptions]):
     ) -> str:
         options = options or LogoutOptions()
 
+        if self._enterprise_connect and not options.federated:
+            warnings.warn(
+                "Enterprise Connect logout without federated=True leaves the IdP session "
+                "active. Pass LogoutOptions(federated=True) to end it.",
+                stacklevel=2,
+            )
+
         if not self._domain_resolver:
-            await self._state_store.delete(self._state_identifier, store_options)
+            # No domain resolver means one fixed domain. Delete the session when a
+            # state store exists. Enterprise Connect has none, so nothing to delete.
+            if self._state_store is not None:
+                await self._state_store.delete(self._state_identifier, store_options)
             domain = self._domain
         else:
             # Resolver mode: delete session if domains match
             domain = await self._resolve_current_domain(store_options)
-            state_data = await self._state_store.get(self._state_identifier, store_options)
+            if self._state_store is not None:
+                state_data = await self._state_store.get(self._state_identifier, store_options)
 
-            if state_data:
-                if hasattr(state_data, "dict") and callable(state_data.dict):
-                    state_data = state_data.dict()
-                session_domain = self._get_session_domain(state_data)
-                if session_domain and self._normalize_url(session_domain) == self._normalize_url(domain):
-                    await self._state_store.delete(self._state_identifier, store_options)
+                if state_data:
+                    if hasattr(state_data, "dict") and callable(state_data.dict):
+                        state_data = state_data.dict()
+                    session_domain = self._get_session_domain(state_data)
+                    if session_domain and self._normalize_url(session_domain) == self._normalize_url(domain):
+                        await self._state_store.delete(self._state_identifier, store_options)
+
+        # Closes the shared-device re-injection path.
+        if self._anonymous_store is not None:
+            try:
+                await self._anonymous_client._end_session_if_active(store_options)
+            except Exception:  # must not prevent logout from completing  # noqa: S110
+                pass
 
         # Return logout URL for the current resolved domain
         logout_url = URL.create_logout_url(
-            domain, self._client_id, options.return_to)
+            domain, self._client_id, options.return_to, federated=bool(options.federated))
 
         return logout_url
 
@@ -936,6 +1516,10 @@ class ServerClient(Generic[TStoreOptions]):
             logout_token: The logout token sent by Auth0
             store_options: Options to pass to the state store
         """
+        # Enterprise Connect keeps no session to revoke, so back-channel logout is a no-op.
+        if self._enterprise_connect:
+            return
+
         if not logout_token:
             raise BackchannelLogoutError("Missing logout token")
 
@@ -1042,6 +1626,7 @@ class ServerClient(Generic[TStoreOptions]):
 
         Raises:
             AccessTokenError: If the token is expired and no refresh token is available.
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         state_data = await self._state_store.get(self._state_identifier, store_options)
 
@@ -1158,6 +1743,8 @@ class ServerClient(Generic[TStoreOptions]):
 
         Raises:
             AccessTokenError: If there was an issue requesting the access token.
+            ConfigurationError: If no client authentication is configured.
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
 
         Returns:
             A dictionary containing the token response from Auth0.
@@ -1173,7 +1760,7 @@ class ServerClient(Generic[TStoreOptions]):
             # Fetch OIDC metadata from the correct domain
             metadata = await self._get_oidc_metadata_cached(domain)
 
-            token_endpoint = metadata.get("token_endpoint")
+            token_endpoint = self._resolve_token_endpoint(metadata)
             if not token_endpoint:
                 raise ApiError("configuration_error",
                                "Token endpoint missing in OIDC metadata")
@@ -1198,12 +1785,15 @@ class ServerClient(Generic[TStoreOptions]):
             if merged_scope:
                 token_params["scope"] = merged_scope
 
+            issuer = metadata.get("issuer") or f"https://{domain}/"
+            client_auth = self._apply_client_authentication(token_params, issuer)
+
             # Exchange the refresh token for an access token
             async with self._get_http_client() as client:
                 response = await client.post(
                     token_endpoint,
                     data=token_params,
-                    auth=(self._client_id, self._client_secret)
+                    auth=client_auth
                 )
 
                 if response.status_code != 200:
@@ -1236,10 +1826,13 @@ class ServerClient(Generic[TStoreOptions]):
                     token_response["expires_at"] = int(
                         time.time()) + token_response["expires_in"]
 
+                if self._use_mtls:
+                    self._warn_if_not_cert_bound(token_response)
+
                 return token_response
 
         except Exception as e:
-            if isinstance(e, ApiError):
+            if isinstance(e, (ApiError, ConfigurationError)):
                 raise
             raise AccessTokenError(
                 AccessTokenErrorCode.REFRESH_TOKEN_ERROR,
@@ -1320,6 +1913,9 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             A dictionary containing the authorizationDetails (when RAR was used).
+
+        Raises:
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         token_endpoint_response = await self.backchannel_authentication({
             "binding_message": options.get("binding_message"),
@@ -1343,6 +1939,7 @@ class ServerClient(Generic[TStoreOptions]):
         state_data["domain"] = domain
 
         await self._state_store.set(self._state_identifier, state_data, store_options)
+        await self._clear_anonymous_session_after_login(store_options)
 
         result = {
             "authorization_details": token_endpoint_response.get("authorization_details")
@@ -1376,6 +1973,7 @@ class ServerClient(Generic[TStoreOptions]):
 
         Raises:
             ApiError: If the backchannel authentication fails
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         backchannel_data = await self.initiate_backchannel_authentication(options, store_options=store_options)
         auth_req_id = backchannel_data.get("auth_req_id")
@@ -1515,12 +2113,14 @@ class ServerClient(Generic[TStoreOptions]):
             if authorization_params:
                 params.update(authorization_params)
 
+            client_auth = self._apply_client_authentication(params, issuer)
+
             # Make the backchannel authentication request
             async with self._get_http_client() as client:
                 backchannel_response = await client.post(
                     backchannel_endpoint,
                     data=params,
-                    auth=(self._client_id, self._client_secret)
+                    auth=client_auth
                 )
 
                 if backchannel_response.status_code != 200:
@@ -1543,7 +2143,7 @@ class ServerClient(Generic[TStoreOptions]):
                 return backchannel_data
 
         except Exception as e:
-            if isinstance(e, ApiError):
+            if isinstance(e, (ApiError, ConfigurationError)):
                 raise
             raise ApiError(
                 "backchannel_error",
@@ -1565,6 +2165,7 @@ class ServerClient(Generic[TStoreOptions]):
 
         Raises:
             AccessTokenError: If there was an issue requesting the access token.
+            ConfigurationError: If no client authentication is configured.
 
         Returns:
             A dictionary containing the token response from Auth0.
@@ -1577,7 +2178,7 @@ class ServerClient(Generic[TStoreOptions]):
             domain = await self._resolve_current_domain(store_options)
             metadata = await self._get_oidc_metadata_cached(domain)
 
-            token_endpoint = metadata.get("token_endpoint")
+            token_endpoint = self._resolve_token_endpoint(metadata)
             if not token_endpoint:
                 raise ApiError("configuration_error",
                                "Token endpoint missing in OIDC metadata")
@@ -1587,15 +2188,17 @@ class ServerClient(Generic[TStoreOptions]):
                 "grant_type": "urn:openid:params:grant-type:ciba",
                 "auth_req_id": auth_req_id,
                 "client_id": self._client_id,
-                "client_secret": self._client_secret
             }
+
+            issuer = metadata.get("issuer") or f"https://{domain}/"
+            client_auth = self._apply_client_authentication(token_params, issuer)
 
             # Exchange the auth_req_id for an access token
             async with self._get_http_client() as client:
                 response = await client.post(
                     token_endpoint,
                     data=token_params,
-                    auth=(self._client_id, self._client_secret)
+                    auth=client_auth
                 )
 
                 if response.status_code != 200:
@@ -1625,7 +2228,7 @@ class ServerClient(Generic[TStoreOptions]):
                 return token_response
 
         except Exception as e:
-            if isinstance(e, (ApiError, PollingApiError)):
+            if isinstance(e, (ApiError, PollingApiError, ConfigurationError)):
                 raise
             raise AccessTokenError(
                 AccessTokenErrorCode.AUTH_REQ_ID_ERROR,
@@ -1653,7 +2256,12 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             URL to redirect the user to for authentication.
+
+        Raises:
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
+
+
         state_data = await self._state_store.get(self._state_identifier, store_options)
 
         if not state_data or not state_data.get("id_token"):
@@ -1722,8 +2330,10 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             Dictionary containing the original app state
-        """
 
+        Raises:
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
+        """
         # We can reuse the interactive login completion since the flow is similar
         result = await self.complete_interactive_login(url, store_options)
 
@@ -1746,6 +2356,9 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             URL to redirect the user to for authentication.
+
+        Raises:
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         state_data = await self._state_store.get(self._state_identifier, store_options)
 
@@ -1814,8 +2427,10 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             Dictionary containing the original app state
-        """
 
+        Raises:
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
+        """
         # We can reuse the interactive login completion since the flow is similar
         result = await self.complete_interactive_login(url, store_options)
 
@@ -1937,7 +2552,10 @@ class ServerClient(Generic[TStoreOptions]):
         Raises:
             AccessTokenForConnectionError: If the access token was not found or
                 there was an issue requesting the access token.
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
+
+
         state_data = await self._state_store.get(self._state_identifier, store_options)
 
         if state_data and hasattr(state_data, "dict") and callable(state_data.dict):
@@ -2008,6 +2626,8 @@ class ServerClient(Generic[TStoreOptions]):
 
         Raises:
             AccessTokenForConnectionError: If there was an issue requesting the access token.
+            ConfigurationError: If no client authentication is configured.
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
 
         Returns:
             Dictionary containing the token response with accessToken, expiresAt, and scope.
@@ -2023,7 +2643,7 @@ class ServerClient(Generic[TStoreOptions]):
             # Fetch OIDC metadata from the correct domain
             metadata = await self._get_oidc_metadata_cached(domain)
 
-            token_endpoint = metadata.get("token_endpoint")
+            token_endpoint = self._resolve_token_endpoint(metadata)
             if not token_endpoint:
                 raise ApiError("configuration_error",
                                "Token endpoint missing in OIDC metadata")
@@ -2042,12 +2662,15 @@ class ServerClient(Generic[TStoreOptions]):
             if "login_hint" in options and options["login_hint"]:
                 params["login_hint"] = options["login_hint"]
 
+            issuer = metadata.get("issuer") or f"https://{domain}/"
+            client_auth = self._apply_client_authentication(params, issuer)
+
             # Make the request
             async with self._get_http_client() as client:
                 response = await client.post(
                     token_endpoint,
                     data=params,
-                    auth=(self._client_id, self._client_secret)
+                    auth=client_auth
                 )
 
                 if response.status_code != 200:
@@ -2068,6 +2691,8 @@ class ServerClient(Generic[TStoreOptions]):
                 }
 
         except Exception as e:
+            if isinstance(e, ConfigurationError):
+                raise
             if isinstance(e, ApiError):
                 raise AccessTokenForConnectionError(
                     AccessTokenForConnectionErrorCode.API_ERROR,
@@ -2102,6 +2727,9 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             The a connect URL containing a ticket to redirect the user to.
+
+        Raises:
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         # Use the default redirect_uri if none is specified
         redirect_uri = options.redirect_uri or self._redirect_uri
@@ -2172,6 +2800,9 @@ class ServerClient(Generic[TStoreOptions]):
 
         Returns:
             A response from the connect account flow.
+
+        Raises:
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         # Parse the URL to get query parameters
         parsed_url = urlparse(url)
@@ -2239,6 +2870,7 @@ class ServerClient(Generic[TStoreOptions]):
         Raises:
             Auth0Error: If there is an error retrieving the access token.
             MyAccountApiError: If the My Account API returns an error response.
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         if take is not None and (not isinstance(take, int) or take < 1):
             raise InvalidArgumentError("take", "The 'take' parameter must be a positive integer.")
@@ -2266,6 +2898,7 @@ class ServerClient(Generic[TStoreOptions]):
         Raises:
             Auth0Error: If there is an error retrieving the access token.
             MyAccountApiError: If the My Account API returns an error response.
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         if not connected_account_id:
             raise MissingRequiredArgumentError("connected_account_id")
@@ -2298,6 +2931,7 @@ class ServerClient(Generic[TStoreOptions]):
         Raises:
             Auth0Error: If there is an error retrieving the access token.
             MyAccountApiError: If the My Account API returns an error response.
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         if take is not None and (not isinstance(take, int) or take < 1):
             raise InvalidArgumentError("take", "The 'take' parameter must be a positive integer.")
@@ -2336,6 +2970,7 @@ class ServerClient(Generic[TStoreOptions]):
         Raises:
             CustomTokenExchangeError: If token exchange fails
             MissingRequiredArgumentError: If required parameters are missing
+            ConfigurationError: If no client authentication is configured
 
         Example:
             ```python
@@ -2397,7 +3032,7 @@ class ServerClient(Generic[TStoreOptions]):
             domain = await self._resolve_current_domain(store_options)
             metadata = await self._get_oidc_metadata_cached(domain)
 
-            token_endpoint = metadata.get("token_endpoint")
+            token_endpoint = self._resolve_token_endpoint(metadata)
             if not token_endpoint:
                 raise ApiError("configuration_error", "Token endpoint missing in OIDC metadata")
 
@@ -2426,17 +3061,23 @@ class ServerClient(Generic[TStoreOptions]):
             # Merge additional authorization params
             if options.authorization_params:
                 # Prevent override of critical parameters
-                forbidden_params = {"grant_type", "client_id", "subject_token", "subject_token_type"}
+                forbidden_params = {
+                    "grant_type", "client_id", "subject_token", "subject_token_type",
+                    "client_assertion", "client_assertion_type",
+                }
                 for key, value in options.authorization_params.items():
                     if key not in forbidden_params:
                         params[key] = value
+
+            issuer = metadata.get("issuer") or f"https://{domain}/"
+            client_auth = self._apply_client_authentication(params, issuer)
 
             # Make the token exchange request
             async with self._get_http_client() as client:
                 response = await client.post(
                     token_endpoint,
                     data=params,
-                    auth=(self._client_id, self._client_secret)
+                    auth=client_auth
                 )
 
                 if response.status_code != 200:
@@ -2482,7 +3123,7 @@ class ServerClient(Generic[TStoreOptions]):
                 f"Token validation failed: {str(e)}"
             )
         except Exception as e:
-            if isinstance(e, (CustomTokenExchangeError, ApiError)):
+            if isinstance(e, (CustomTokenExchangeError, ApiError, ConfigurationError)):
                 raise
             raise CustomTokenExchangeError(
                 CustomTokenExchangeErrorCode.TOKEN_EXCHANGE_FAILED,
@@ -2511,6 +3152,7 @@ class ServerClient(Generic[TStoreOptions]):
         Raises:
             CustomTokenExchangeError: If token exchange fails
             ApiError: If session management fails
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
 
         Example:
             ```python
@@ -2625,6 +3267,7 @@ class ServerClient(Generic[TStoreOptions]):
 
             # Store session
             await self._state_store.set(self._state_identifier, state_data, options=store_options)
+            await self._clear_anonymous_session_after_login(store_options)
 
             # Build result
             result = LoginWithCustomTokenExchangeResult(
@@ -2763,6 +3406,8 @@ class ServerClient(Generic[TStoreOptions]):
 
         Raises:
             CustomTokenExchangeError: If no actor can be resolved or the exchange fails
+            InvalidArgumentError: If organization is provided but blank
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         try:
             # Validate the subject up front - before any session read/refresh/network.
@@ -2776,6 +3421,9 @@ class ServerClient(Generic[TStoreOptions]):
                     CustomTokenExchangeErrorCode.INVALID_TOKEN_FORMAT,
                     "subject_token_type cannot be empty or whitespace-only"
                 )
+
+            if organization is not None and not organization.strip():
+                raise InvalidArgumentError("organization", "organization must not be blank")
 
             actor_token, actor_token_type = await self._resolve_actor_token(
                 actor_token, actor_token_type, store_options)
@@ -2805,7 +3453,7 @@ class ServerClient(Generic[TStoreOptions]):
                 token_type=response.token_type,
                 scope=response.scope,
             )
-        except (CustomTokenExchangeError, ApiError):
+        except (CustomTokenExchangeError, InvalidArgumentError, ApiError):
             raise
         except Exception as e:
             raise CustomTokenExchangeError(
@@ -2838,6 +3486,7 @@ class ServerClient(Generic[TStoreOptions]):
         Raises:
             MissingRequiredArgumentError: If target_login_url is missing or blank
             InvalidArgumentError: If target_login_url is not an absolute https URL, or organization is blank
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         URL.validate_https_redirect_target(target_login_url, "target_login_url")
 
@@ -2856,6 +3505,11 @@ class ServerClient(Generic[TStoreOptions]):
     @property
     def mfa(self) -> MfaClient:
         """Access the MFA client for multi-factor authentication operations."""
+        if self._enterprise_connect:
+            raise EnterpriseConnectError(
+                EnterpriseConnectErrorCode.NOT_SUPPORTED,
+                "mfa is not supported in Enterprise Connect mode.",
+            )
         return self._mfa_client
 
     # ============================================================================
@@ -2869,6 +3523,8 @@ class ServerClient(Generic[TStoreOptions]):
         organization: Optional[str] = None,
         user_metadata: Optional[dict[str, Any]] = None,
         store_options: Optional[dict[str, Any]] = None,
+        delivery_method: Optional[PasskeyDeliveryMethod] = None,
+        client_ip: Optional[str] = None,
     ) -> PasskeySignupChallengeResponse:
         """
         Step 1 of 2: Initiate a passkey signup challenge (POST /passkey/register).
@@ -2884,13 +3540,21 @@ class ServerClient(Generic[TStoreOptions]):
             user_metadata: Optional custom metadata added at the root of the request body,
                            not nested inside user_profile (per Auth0 API spec).
             store_options: Optional options for domain resolution.
+            delivery_method: Optional channel for the phone verification code, "text" or "voice".
+            client_ip: Optional end user IP address, sent as the auth0-forwarded-for header.
 
         Returns:
-            PasskeySignupChallengeResponse with auth_session and authn_params_public_key.
+            PasskeySignupChallengeResponse with auth_session, authn_params_public_key and,
+            when the connection requires verification, verification_required.
 
         Raises:
-            PasskeyError: If the challenge request fails.
+            InvalidArgumentError: If delivery_method is set to a value other than "text" or "voice".
+            PasskeyError: If the challenge request fails or the request is rate limited.
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
+        if delivery_method is not None and delivery_method not in ("text", "voice"):
+            raise InvalidArgumentError("delivery_method", "delivery_method must be 'text' or 'voice'")
+
         try:
             domain = await self._resolve_current_domain(store_options)
 
@@ -2906,22 +3570,29 @@ class ServerClient(Generic[TStoreOptions]):
                 body["realm"] = connection
             if resolved_org:
                 body["organization"] = resolved_org
+            if delivery_method:
+                body["delivery_method"] = delivery_method
 
             async with self._get_http_client() as client:
                 url = f"https://{domain}{self.PASSKEY_REGISTER_PATH}"
-                response = await client.post(url, json=body)
+                headers = {FORWARDED_FOR_HEADER: client_ip} if client_ip else {}
+                response = await client.post(url, json=body, headers=headers)
 
                 if response.status_code != 200:
                     try:
                         error_data = response.json()
                     except (json.JSONDecodeError, ValueError):
+                        error_data = None
+                    if not isinstance(error_data, dict):
                         raise PasskeyError(
                             PasskeyErrorCode.CHALLENGE_FAILED,
                             f"Passkey signup challenge failed with status {response.status_code}",
+                            **self._passkey_http_error_details(response),
                         )
                     raise PasskeyError(
                         error_data.get("error", PasskeyErrorCode.CHALLENGE_FAILED),
                         error_data.get("error_description", "Passkey signup challenge failed"),
+                        **self._passkey_http_error_details(response),
                     )
 
                 try:
@@ -2945,6 +3616,7 @@ class ServerClient(Generic[TStoreOptions]):
         connection: Optional[str] = None,
         organization: Optional[str] = None,
         store_options: Optional[dict[str, Any]] = None,
+        client_ip: Optional[str] = None,
     ) -> PasskeyLoginChallengeResponse:
         """
         Step 1 of 2: Initiate a passkey login challenge (POST /passkey/challenge).
@@ -2953,17 +3625,32 @@ class ServerClient(Generic[TStoreOptions]):
         then call signin_with_passkey() with the auth_session and credential result.
 
         Args:
-            username: Optional username hint for conditional UI.
+            username: Deprecated and ignored. Auth0 rejects ``username`` on the
+                passkey login challenge (the user is identified by the selected
+                credential, not by a supplied username), so it is never forwarded.
+                Retained for backward compatibility and will be removed in a future
+                major release. Passing it emits a DeprecationWarning.
             connection: Auth0 database connection name (realm).
             organization: Auth0 organization ID or name.
             store_options: Optional options for domain resolution.
+            client_ip: Optional end user IP address, sent as the auth0-forwarded-for header.
 
         Returns:
             PasskeyLoginChallengeResponse with auth_session and authn_params_public_key.
 
         Raises:
-            PasskeyError: If the challenge request fails.
+            PasskeyError: If the challenge request fails or the request is rate limited.
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
+        if username is not None:
+            warnings.warn(
+                "The 'username' argument to passkey_login_challenge is ignored: Auth0 "
+                "rejects 'username' on the passkey login challenge (the user is "
+                "identified by the selected credential). It is retained for backward "
+                "compatibility and will be removed in a future major release.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         try:
             domain = await self._resolve_current_domain(store_options)
 
@@ -2971,8 +3658,6 @@ class ServerClient(Generic[TStoreOptions]):
             body: dict[str, Any] = {"client_id": self._client_id}
             if self._client_secret:
                 body["client_secret"] = self._client_secret
-            if username:
-                body["username"] = username
             if connection:
                 body["realm"] = connection
             if resolved_org:
@@ -2980,19 +3665,24 @@ class ServerClient(Generic[TStoreOptions]):
 
             async with self._get_http_client() as client:
                 url = f"https://{domain}{self.PASSKEY_CHALLENGE_PATH}"
-                response = await client.post(url, json=body)
+                headers = {FORWARDED_FOR_HEADER: client_ip} if client_ip else {}
+                response = await client.post(url, json=body, headers=headers)
 
                 if response.status_code != 200:
                     try:
                         error_data = response.json()
                     except (json.JSONDecodeError, ValueError):
+                        error_data = None
+                    if not isinstance(error_data, dict):
                         raise PasskeyError(
                             PasskeyErrorCode.CHALLENGE_FAILED,
                             f"Passkey login challenge failed with status {response.status_code}",
+                            **self._passkey_http_error_details(response),
                         )
                     raise PasskeyError(
                         error_data.get("error", PasskeyErrorCode.CHALLENGE_FAILED),
                         error_data.get("error_description", "Passkey login challenge failed"),
+                        **self._passkey_http_error_details(response),
                     )
 
                 try:
@@ -3010,6 +3700,24 @@ class ServerClient(Generic[TStoreOptions]):
                 raise
             raise PasskeyError(PasskeyErrorCode.CHALLENGE_FAILED, "Passkey login challenge failed", e) from e
 
+    @staticmethod
+    def _passkey_http_error_details(response) -> dict:
+        try:
+            retry_after = int(response.headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            retry_after = None  # missing, an HTTP date, or not a number
+        if retry_after is not None and retry_after < 0:
+            retry_after = None
+        return {"status_code": response.status_code, "retry_after": retry_after}
+
+    @staticmethod
+    def _is_dpop_nonce_challenge(response) -> bool:
+        try:
+            data = response.json()
+        except ValueError:
+            return False
+        return isinstance(data, dict) and data.get("error") in ("use_dpop_nonce", "invalid_dpop_proof")
+
     async def signin_with_passkey(
         self,
         auth_session: str,
@@ -3020,6 +3728,8 @@ class ServerClient(Generic[TStoreOptions]):
         scope: Optional[str] = None,
         audience: Optional[str] = None,
         dpop_key: Optional["jwk.JWK"] = None,
+        verification: Optional[dict[str, Optional[str]]] = None,
+        client_ip: Optional[str] = None,
     ) -> PasskeyLoginResult:
         """
         Completes passkey authentication by exchanging the WebAuthn assertion
@@ -3040,6 +3750,8 @@ class ServerClient(Generic[TStoreOptions]):
             dpop_key: Optional EC P-256 JWK for DPoP-bound token exchange. When provided,
                       attaches a DPoP proof header so Auth0 issues a DPoP-bound token
                       (token_type: DPoP). Required when the tenant mandates DPoP binding.
+            verification: Optional signup codes keyed by "email" or "phone", not used for login.
+            client_ip: Optional end user IP address, sent as the auth0-forwarded-for header.
 
         Returns:
             PasskeyLoginResult containing state_data with user claims and token sets,
@@ -3047,21 +3759,52 @@ class ServerClient(Generic[TStoreOptions]):
 
         Raises:
             MissingRequiredArgumentError: If auth_session or authn_response is missing.
-            PasskeyError: If token exchange or session creation fails.
+            ConfigurationError: If dpop_key is combined with use_mtls. DPoP and mTLS
+                use incompatible token-binding mechanisms and cannot be used together.
+            InvalidArgumentError: If verification has a key other than "email" or "phone",
+                or a code that is not a string.
+            PasskeyError: If token exchange or session creation fails, or the request is
+                rate limited.
+            MfaRequiredError: If the tenant requires step-up MFA after the passkey sign-in.
+            ApiError: If the ID token fails signature, audience, expiry or JWKS validation.
+            IssuerValidationError: If the ID token issuer does not match the tenant.
             OrganizationTokenValidationError: If an organization was requested but the
                 token response included no ID token, or the ID token's org claim does
                 not match.
+            EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
         if not auth_session:
             raise MissingRequiredArgumentError("auth_session")
         if authn_response is None:
             raise MissingRequiredArgumentError("authn_response")
+        if self._use_mtls and dpop_key is not None:
+            raise ConfigurationError(
+                "dpop_key cannot be combined with use_mtls. DPoP and mTLS bind tokens "
+                "differently. DPoP would take precedence and the token would not be "
+                "certificate-bound."
+            )
+        if verification is not None and not isinstance(verification, dict):
+            raise InvalidArgumentError(
+                "verification", "verification must be a dict keyed by 'email' or 'phone'"
+            )
+        verification_codes: dict[str, str] = {}
+        for identifier, code in (verification or {}).items():
+            if identifier not in self.PASSKEY_VERIFICATION_IDENTIFIERS:
+                raise InvalidArgumentError(
+                    "verification", "verification keys must be 'email' or 'phone'"
+                )
+            if code is not None and not isinstance(code, str):
+                raise InvalidArgumentError(
+                    "verification", f"the '{identifier}' verification code must be a string"
+                )
+            if code and code.strip():
+                verification_codes[identifier] = code
 
         try:
             domain = await self._resolve_current_domain(store_options)
             metadata = await self._get_oidc_metadata_cached(domain)
 
-            token_endpoint = metadata.get("token_endpoint")
+            token_endpoint = self._resolve_token_endpoint(metadata)
             if not token_endpoint:
                 raise PasskeyError(PasskeyErrorCode.TOKEN_EXCHANGE_FAILED, "Token endpoint missing in OIDC metadata")
 
@@ -3072,8 +3815,10 @@ class ServerClient(Generic[TStoreOptions]):
                 "auth_session": auth_session,
                 "authn_response": authn_response.model_dump(by_alias=True, exclude_none=True),
             }
-            if self._client_secret:
-                body["client_secret"] = self._client_secret
+            # Passkey signin allows public clients, so only authenticate when configured.
+            if self._client_secret or self._client_assertion_signing_key:
+                issuer = metadata.get("issuer") or f"https://{domain}/"
+                self._apply_client_authentication(body, issuer, in_body=True)
             if connection:
                 body["realm"] = connection
             if resolved_org:
@@ -3082,23 +3827,24 @@ class ServerClient(Generic[TStoreOptions]):
                 body["scope"] = scope
             if audience:
                 body["audience"] = audience
+            if verification_codes:
+                body["verification"] = verification_codes
 
             async with self._get_http_client() as client:
-                headers = {}
+                headers = {FORWARDED_FOR_HEADER: client_ip} if client_ip else {}
                 if dpop_key is not None:
                     headers["DPoP"] = make_dpop_proof_for_token_endpoint(
                         dpop_key, "POST", token_endpoint
                     )
                 response = await client.post(token_endpoint, json=body, headers=headers)
 
-                # RFC 9449 — the authorization server signals a required nonce
-                # with HTTP 400 + error="use_dpop_nonce" + DPoP-Nonce. Accept
-                # 401 as well so the retry holds against servers that mirror the
-                # resource-server status.
+                # RFC 9449 nonce challenge: HTTP 400 or 401 with error use_dpop_nonce or
+                # invalid_dpop_proof (expired proof) and DPoP-Nonce.
                 if (
                     dpop_key is not None
                     and response.status_code in (400, 401)
                     and response.headers.get("DPoP-Nonce")
+                    and self._is_dpop_nonce_challenge(response)
                 ):
                     nonce = response.headers["DPoP-Nonce"]
                     headers["DPoP"] = make_dpop_proof_for_token_endpoint(
@@ -3110,9 +3856,12 @@ class ServerClient(Generic[TStoreOptions]):
                     try:
                         error_data = response.json()
                     except (json.JSONDecodeError, ValueError):
+                        error_data = None
+                    if not isinstance(error_data, dict):
                         raise PasskeyError(
                             PasskeyErrorCode.TOKEN_EXCHANGE_FAILED,
                             f"Passkey token exchange failed with status {response.status_code}",
+                            **self._passkey_http_error_details(response),
                         )
                     error_code = error_data.get("error", PasskeyErrorCode.TOKEN_EXCHANGE_FAILED)
                     if error_code == "mfa_required":
@@ -3130,6 +3879,9 @@ class ServerClient(Generic[TStoreOptions]):
                     raise PasskeyError(
                         error_code,
                         error_data.get("error_description", "Passkey token exchange failed"),
+                        auth_session=error_data.get("auth_session"),
+                        verification_required=error_data.get("verification_required"),
+                        **self._passkey_http_error_details(response),
                     )
 
                 try:
@@ -3219,6 +3971,7 @@ class ServerClient(Generic[TStoreOptions]):
             )
 
             await self._state_store.set(self._state_identifier, state_data, options=store_options)
+            await self._clear_anonymous_session_after_login(store_options)
 
             return PasskeyLoginResult(state_data=state_data.model_dump())
 
@@ -3226,3 +3979,182 @@ class ServerClient(Generic[TStoreOptions]):
             if isinstance(e, (PasskeyError, MissingRequiredArgumentError, ValidationError, ApiError, IssuerValidationError, MfaRequiredError, OrganizationTokenValidationError)):
                 raise
             raise PasskeyError(PasskeyErrorCode.TOKEN_EXCHANGE_FAILED, "Passkey sign-in failed", e) from e
+
+    # ============================================================================
+    # Passwordless (embedded login)
+    # ============================================================================
+
+    @property
+    def passwordless(self) -> PasswordlessClient:
+        """Access the passwordless client for embedded passwordless operations."""
+        if self._enterprise_connect:
+            raise EnterpriseConnectError(
+                EnterpriseConnectErrorCode.NOT_SUPPORTED,
+                "passwordless is not supported in Enterprise Connect mode.",
+            )
+        return self._passwordless_client
+
+    # ============================================================================
+    # Enterprise Connect (embedded login)
+    # ============================================================================
+
+    async def _is_federated_domain(
+        self, email_domain: str, store_options: Optional[dict[str, Any]] = None
+    ) -> bool:
+        """
+        Resolve whether an email domain is Auth0-managed for enterprise SSO.
+
+        A routing hint only, backed by WebFinger. Fails closed to False on any
+        error or non-200/non-404 response. It is never an authorization decision
+        - org membership is still enforced after the callback.
+
+        Args:
+            email_domain: The email domain to check (case-insensitive).
+            store_options: Per-request store options threaded to domain resolution.
+
+        Returns:
+            True only when Auth0 reports the domain as a managed OIDC issuer.
+        """
+        if not email_domain or not email_domain.strip():
+            return False
+        email_domain = email_domain.strip().lower()
+        domain = await self._resolve_current_domain(store_options)
+        cache_key = f"{domain}:{email_domain}"
+        now = time.time()
+
+        cached = self._webfinger_cache.get(cache_key)
+        if cached and cached["expires_at"] > now:
+            return cached["value"]
+
+        params = {
+            "resource": f"urn:auth0:discovery:domain:{email_domain}",
+            "rel": WEBFINGER_ISSUER_REL,
+        }
+        try:
+            async with self._get_http_client(timeout=5.0) as client:
+                response = await client.get(
+                    f"https://{domain}/.well-known/webfinger", params=params
+                )
+        except httpx.HTTPError:
+            return False
+
+        if response.status_code == 429:
+            warnings.warn(
+                "WebFinger discovery was rate-limited; treating the domain as "
+                "not federated for this request.",
+                stacklevel=2,
+            )
+
+        if response.status_code == 200:
+            self._cache_webfinger_result(cache_key, True, now + WEBFINGER_CACHE_TTL_FOUND)
+            return True
+        if response.status_code == 404:
+            self._cache_webfinger_result(cache_key, False, now + WEBFINGER_CACHE_TTL_NOT_FOUND)
+            return False
+        return False
+
+    def _cache_webfinger_result(self, key: str, value: bool, expires_at: float) -> None:
+        """Store a discovery result under a bounded FIFO cache."""
+        self._webfinger_cache[key] = {"value": value, "expires_at": expires_at}
+        self._webfinger_cache.move_to_end(key)
+        while len(self._webfinger_cache) > WEBFINGER_CACHE_MAX_ENTRIES:
+            self._webfinger_cache.popitem(last=False)
+
+    async def start_enterprise_login(
+        self,
+        options: StartEnterpriseLoginOptions,
+        store_options: Optional[dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """
+        Begin an Enterprise Connect login from an email address.
+
+        Runs WebFinger discovery on the email domain. When the domain is managed,
+        builds an authorization URL with the email as `login_hint` so Auth0 can
+        resolve the connection and organization. When it is not managed, returns
+        None so the caller can fall back to its own login. A static client-level
+        organization is never forwarded - Auth0 resolves it from the email.
+
+        Args:
+            options: Enterprise login options carrying the user's email.
+            store_options: Per-request store options threaded through the flow.
+
+        Returns:
+            The authorization URL to redirect to, or None when the domain is not
+            managed by Auth0.
+
+        Raises:
+            MissingRequiredArgumentError: If no email is provided.
+            InvalidArgumentError: If the email is not a valid address.
+        """
+        if options is None or not getattr(options, "email", None):
+            raise MissingRequiredArgumentError("email")
+        email = options.email.strip()
+        if "@" not in email or email.startswith("@") or email.endswith("@"):
+            raise InvalidArgumentError("email", "A valid email address is required.")
+        email_domain = email.rsplit("@", 1)[1].lower()
+
+        if not await self._is_federated_domain(email_domain, store_options):
+            return None
+
+        auth_params = dict(options.authorization_params or {})
+        auth_params["login_hint"] = email
+        login_options = StartInteractiveLoginOptions(
+            pushed_authorization_requests=options.pushed_authorization_requests,
+            app_state=options.app_state,
+            authorization_params=auth_params,
+            organization=options.organization,
+            invitation=options.invitation,
+        )
+        return await self.start_interactive_login(login_options, store_options)
+
+    # ============================================================================
+    # ANONYMOUS SESSIONS
+    # ============================================================================
+
+    @property
+    def anonymous(self) -> AnonymousClient:
+        """Access the anonymous sessions client for pre-login anon@ identity operations."""
+        return self._anonymous_client
+
+
+async def is_federated_domain(domain: str, email_domain: str, timeout: float = 5.0) -> bool:
+    """
+    Check whether an email domain is Auth0-managed for enterprise SSO via WebFinger.
+
+    A stateless routing hint, not an authorization decision. Fails closed to False
+    on any error or non-200/non-404 response. Prefer `ServerClient` in normal
+    use, which caches results and resolves the domain per request. This standalone
+    form is for callers that need a one-off check without a client instance.
+
+    Args:
+        domain: The Auth0 domain to query.
+        email_domain: The email domain to check (case-insensitive).
+        timeout: Per-request timeout in seconds.
+
+    Returns:
+        True only when Auth0 reports the domain as a managed OIDC issuer.
+    """
+    if not domain or not email_domain or not email_domain.strip():
+        return False
+    email_domain = email_domain.strip().lower()
+    params = {
+        "resource": f"urn:auth0:discovery:domain:{email_domain}",
+        "rel": WEBFINGER_ISSUER_REL,
+    }
+    try:
+        async with httpx.AsyncClient(
+            headers=Telemetry.default().headers, timeout=timeout
+        ) as client:
+            response = await client.get(
+                f"https://{domain}/.well-known/webfinger", params=params
+            )
+    except httpx.HTTPError:
+        return False
+
+    if response.status_code == 429:
+        warnings.warn(
+            "WebFinger discovery was rate-limited; treating the domain as not "
+            "federated for this request.",
+            stacklevel=2,
+        )
+    return response.status_code == 200

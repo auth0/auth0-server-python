@@ -1,5 +1,59 @@
 # Change Log
 
+## [1.0.0b20](https://github.com/auth0/auth0-server-python/tree/1.0.0b20) (2026-10-23)
+[Full Changelog](https://github.com/auth0/auth0-server-python/compare/1.0.0b19...1.0.0b20)
+
+**Added**
+- feat: add identifier verification to native passkey signup. `passkey_signup_challenge` reports which identifiers need a code via `verification_required`, `signin_with_passkey` accepts the codes via `verification`, and `PasskeyError` now exposes `auth_session`, `verification_required`, `is_verification_retryable`, `status_code` and `retry_after` so callers can re-prompt for unverified identifiers or detect a rate limit. Also adds `delivery_method` and `client_ip` parameters [\#183](https://github.com/auth0/auth0-server-python/pull/183) ([rmad17](https://github.com/rmad17))
+
+## [1.0.0b19](https://github.com/auth0/auth0-server-python/tree/1.0.0b19) (2026-10-08)
+[Full Changelog](https://github.com/auth0/auth0-server-python/compare/1.0.0b18...1.0.0b19)
+
+**Fixed**
+- fix: preserve `invalid_session_token` as a distinct `AnonymousSessionTokenError` code, previously it was collapsed into `session_expired`, preventing callers from distinguishing a structurally invalid token (rotated, revoked) from a naturally expired one [\#181](https://github.com/auth0/auth0-server-python/pull/181) ([rmad17](https://github.com/rmad17))
+
+## [1.0.0b18](https://github.com/auth0/auth0-server-python/tree/1.0.0b18) (2026-10-01)
+[Full Changelog](https://github.com/auth0/auth0-server-python/compare/1.0.0b17...1.0.0b18)
+
+**Added**
+- feat: add anonymous sessions support via `ServerClient.anonymous`, pre-login `anon@<uuid>` identity with short-lived access token, metadata (up to 1 KB), automatic transfer token injection on login, and configurable clear on login [\#156](https://github.com/auth0/auth0-server-python/pull/156) ([rmad17](https://github.com/rmad17))
+- feat: add Experiment Center override params (`experiment_id`, `variation_id`, `segment_id`) to `AuthorizationParameters` for interactive login, for parity with other Auth0 SDKs [\#177](https://github.com/auth0/auth0-server-python/pull/177) ([nandan-bhat](https://github.com/nandan-bhat))
+
+**Fixed**
+- fix: stop forwarding `username` in `passkey_login_challenge` to prevent Auth0 rejections. The parameter is retained for backward compatibility and now emits a `DeprecationWarning` [\#175](https://github.com/auth0/auth0-server-python/pull/175) ([tanya732](https://github.com/tanya732))
+
+## [1.0.0b17](https://github.com/auth0/auth0-server-python/tree/1.0.0b17) (2026-09-16)
+[Full Changelog](https://github.com/auth0/auth0-server-python/compare/1.0.0b16...1.0.0b17)
+
+**Added**
+- feat: add support for enterprise connect [\#167](https://github.com/auth0/auth0-server-python/pull/167) ([rmad17](https://github.com/rmad17))
+
+**Changed**
+- docs: Extracts organizations example to a dedicated markdown file [\#166](https://github.com/auth0/auth0-server-python/pull/166) ([kailash-b](https://github.com/kailash-b))
+
+## [1.0.0b16](https://github.com/auth0/auth0-server-python/tree/1.0.0b16) (2026-09-10)
+[Full Changelog](https://github.com/auth0/auth0-server-python/compare/1.0.0b15...1.0.0b16)
+
+**Added**
+- feat: add mTLS (RFC 8705) client authentication - new `use_mtls` and `ssl_context` params let `ServerClient` present a TLS client certificate at the token endpoint instead of sending a client secret [\#159](https://github.com/auth0/auth0-server-python/pull/159) ([cschetan77](https://github.com/cschetan77))
+
+## [1.0.0b15](https://github.com/auth0/auth0-server-python/tree/1.0.0b15) (2026-09-07)
+[Full Changelog](https://github.com/auth0/auth0-server-python/compare/1.0.0b14...1.0.0b15)
+
+⚠️ **Breaking Changes**
+- feat!: add Private Key JWT (`private_key_jwt`) client authentication - clients with neither a `client_secret` nor a `client_assertion_signing_key` now raise `ConfigurationError` instead of proceeding as a public client. PAR requests now set `response_type=code` [\#154](https://github.com/auth0/auth0-server-python/pull/154) ([kishore7snehil](https://github.com/kishore7snehil))
+
+**Added**
+- feat: passwordless support - adds `ServerClient.passwordless` for Email OTP, SMS OTP, and Email Magic Link embedded flows [\#153](https://github.com/auth0/auth0-server-python/pull/153) ([rmad17](https://github.com/rmad17))
+- feat: Private JWT CA support for passwordless - extends passwordless start and verify to use `_apply_client_authentication` so `private_key_jwt` is supported [\#158](https://github.com/auth0/auth0-server-python/pull/158) ([rmad17](https://github.com/rmad17))
+
+**Fixed**
+- fix: reject blank organization before actor resolution in session transfer token request [\#150](https://github.com/auth0/auth0-server-python/pull/150) ([kishore7snehil](https://github.com/kishore7snehil))
+
+**Changed**
+- docs: add Step-up authentication example [\#161](https://github.com/auth0/auth0-server-python/pull/161) ([kailash-b](https://github.com/kailash-b))
+- docs: fix documentation drift in README and examples [\#144](https://github.com/auth0/auth0-server-python/pull/144) ([rmad17](https://github.com/rmad17))
+
 ## [1.0.0b14](https://github.com/auth0/auth0-server-python/tree/1.0.0b14) (2026-07-29)
 [Full Changelog](https://github.com/auth0/auth0-server-python/compare/1.0.0b13...1.0.0b14)
 
