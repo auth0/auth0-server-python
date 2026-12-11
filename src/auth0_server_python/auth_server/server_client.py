@@ -157,13 +157,13 @@ class ServerClient(Generic[TStoreOptions]):
 
     def __init__(
         self,
-        domain: str | Callable[[dict[str, Any] | None], str] = None,
-        client_id: str = None,
-        client_secret: str = None,
+        domain: str | Callable[[dict[str, Any] | None], str] | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
         client_assertion_signing_key: str | None = None,
         client_assertion_signing_alg: str | None = None,
         redirect_uri: str | None = None,
-        secret: str = None,
+        secret: str | None = None,
         transaction_store=None,
         state_store=None,
         anonymous_store=None,
