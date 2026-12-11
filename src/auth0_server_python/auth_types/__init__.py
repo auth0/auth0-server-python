@@ -21,6 +21,7 @@ EnrollmentType = Literal[
     "passkey", "email", "phone", "totp", "push-notification", "recovery-code", "password"
 ]
 PreferredAuthMethod = Literal["sms", "voice"]
+PasskeyDeliveryMethod = Literal["text", "voice"]
 
 # Deprecated public aliases resolved lazily (PEP 562) so access emits a warning
 # while imports keep working. Remove in a future release.
@@ -236,6 +237,16 @@ class LogoutOptions(BaseModel):
     federated: Optional[bool] = False
 
 
+class CreateAnonymousSessionOptions(BaseModel):
+    """Options bundle for create_session(), carrying audience, scope, and metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    audience: Optional[str] = None
+    scope: Optional[str] = None
+    metadata: Optional[dict[str, Any]] = None
+
+
 class AuthorizationParameters(BaseModel):
     """
     Parameters used in authorization requests.
@@ -245,6 +256,12 @@ class AuthorizationParameters(BaseModel):
     scope: Optional[str] = None
     audience: Optional[str] = None
     redirect_uri: Optional[str] = None
+    # Auth0 Experiment Center (A/B testing) override params, applied to this request only.
+    # Pass any of them to hint a specific experiment, variation, or segment instead of the
+    # automatic assignment. These are optional override hints, not a strict contract.
+    experiment_id: Optional[str] = None
+    variation_id: Optional[str] = None
+    segment_id: Optional[str] = None
 
     class Config:
         extra = "allow"  # Allow additional OAuth parameters
@@ -718,11 +735,15 @@ class PasskeyLoginResult(BaseModel):
 
 
 class PasskeyRpInfo(BaseModel):
+    """Relying party identity for a WebAuthn ceremony."""
+
     id: str
     name: str
 
 
 class PasskeyUserInfo(BaseModel):
+    """User identity for a WebAuthn registration."""
+
     model_config = ConfigDict(populate_by_name=True)
     id: str
     name: str
@@ -730,17 +751,23 @@ class PasskeyUserInfo(BaseModel):
 
 
 class PasskeyPubKeyCredParam(BaseModel):
+    """Public key type and algorithm the relying party accepts."""
+
     type: str
     alg: int
 
 
 class PasskeyAuthenticatorSelection(BaseModel):
+    """Authenticator requirements for a WebAuthn registration."""
+
     model_config = ConfigDict(populate_by_name=True)
     resident_key: Optional[str] = Field(None, alias="residentKey")
     user_verification: Optional[str] = Field(None, alias="userVerification")
 
 
 class PasskeyPublicKeyOptions(BaseModel):
+    """WebAuthn public key options to pass to the browser credentials API."""
+
     model_config = ConfigDict(populate_by_name=True, extra="allow")
     challenge: str
     rp: Optional[PasskeyRpInfo] = None
@@ -773,6 +800,8 @@ class EnrollmentChallengeResponse(BaseModel):
 
 
 class PasskeyAuthResponse(BaseModel):
+    """WebAuthn credential returned by the browser, passed to signin_with_passkey."""
+
     model_config = ConfigDict(populate_by_name=True)
     id: str
     raw_id: str = Field(alias="rawId")
@@ -835,6 +864,8 @@ class GetFactorsResponse(BaseModel):
 
 
 class PasskeyUserProfile(BaseModel):
+    """User profile attributes sent with a passkey signup challenge."""
+
     model_config = ConfigDict(extra="allow")
     email: Optional[str] = None
     name: Optional[str] = None
@@ -847,20 +878,25 @@ class PasskeyUserProfile(BaseModel):
 
 
 class _PasskeyChallengeResponseBase(BaseModel):
-    auth_session: str
+    model_config = ConfigDict(hide_input_in_errors=True)
+    auth_session: str = Field(repr=False)
     authn_params_public_key: PasskeyPublicKeyOptions
 
 
 class PasskeySignupChallengeResponse(_PasskeyChallengeResponseBase):
-    pass
+    """Signup challenge, with verification_required set when the user must enter codes first. auth_session is hidden from repr and str."""
+
+    verification_required: Optional[list[str]] = None
 
 
 class PasskeyLoginChallengeResponse(_PasskeyChallengeResponseBase):
-    pass
+    """Login challenge with the auth_session and WebAuthn options for the browser. auth_session is hidden from repr and str."""
 
 
 class PasskeyTokenResponse(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    """Token endpoint response for the passkey grant."""
+
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
     access_token: str
     token_type: str = "Bearer"
     expires_in: int
@@ -869,6 +905,83 @@ class PasskeyTokenResponse(BaseModel):
     id_token: Optional[str] = None
     refresh_token: Optional[str] = None
 
+
+# =============================================================================
+# Anonymous Session Types
+# =============================================================================
+
+
+class AnonymousSession(BaseModel):
+    """Public result of create_session() and the renewal ladder."""
+
+    access_token: str
+    expires_at: int
+    session_expires_at: Optional[int] = None
+    metadata: Optional[dict[str, Any]] = None
+    sub: Optional[str] = None
+    scope: Optional[str] = None
+
+
+class AnonymousSessionData(BaseModel):
+    """Identity and metadata fields returned by AnonymousClient.get_session(), with no session_token."""
+
+    sub: Optional[str] = None
+    metadata: Optional[dict[str, Any]] = None
+    created_at: int
+    session_expires_at: Optional[int] = None
+    domain: Optional[str] = None
+
+
+class AnonymousTokenResponse(BaseModel):
+    """Raw response from POST /anonymous/token."""
+
+    access_token: str
+    token_type: str = "Bearer"
+    expires_in: int
+    session_expires_in: Optional[int] = None
+    session_token: Optional[str] = None
+    scope: Optional[str] = None
+
+
+class AnonymousCreateTokenResponse(AnonymousTokenResponse):
+    """Raw response from POST /anonymous/token on the create path."""
+
+    session_token: str
+
+
+class AnonymousTransferTokenResponse(BaseModel):
+    """Raw response from POST /anonymous/token on the transfer-ticket path."""
+
+    model_config = ConfigDict(extra="ignore")
+    anon_transfer_token: str
+    token_type: Optional[str] = None
+    expires_in: Optional[int] = None
+
+
+class AnonymousTokenSetEntry(BaseModel):
+    """One cached access token for a specific audience/scope pair."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    access_token: str
+    expires_at: int
+    audience: Optional[str] = None
+    scope: Optional[str] = None
+    granted_scope: Optional[str] = None
+
+
+class AnonymousSessionContext(BaseModel):
+    """Internal context stored inside the encrypted anonymous session record, rejecting extra fields so a tampered payload raises on decrypt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_token: str
+    token_sets: list[AnonymousTokenSetEntry] = Field(default_factory=list)
+    session_expires_at: Optional[int] = None
+    metadata: Optional[dict[str, Any]] = None
+    created_at: int
+    domain: Optional[str] = None
+    sub: Optional[str] = None
 
 
 # =============================================================================

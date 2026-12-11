@@ -28,9 +28,13 @@ from auth0_server_python.auth_schemes.client_assertion import (
     validate_client_assertion_key,
 )
 from auth0_server_python.auth_schemes.dpop_auth import make_dpop_proof_for_token_endpoint
+from auth0_server_python.auth_server.anonymous import AnonymousClient
 from auth0_server_python.auth_server.mfa_client import DEFAULT_MFA_TOKEN_TTL, MfaClient
 from auth0_server_python.auth_server.my_account_client import MyAccountClient
-from auth0_server_python.auth_server.passwordless_client import PasswordlessClient
+from auth0_server_python.auth_server.passwordless_client import (
+    FORWARDED_FOR_HEADER,
+    PasswordlessClient,
+)
 from auth0_server_python.auth_types import (
     CompleteConnectAccountRequest,
     CompleteConnectAccountResponse,
@@ -46,6 +50,7 @@ from auth0_server_python.auth_types import (
     MfaRequirements,
     MfaVerifyResponse,
     PasskeyAuthResponse,
+    PasskeyDeliveryMethod,
     PasskeyLoginChallengeResponse,
     PasskeyLoginResult,
     PasskeySignupChallengeResponse,
@@ -99,7 +104,8 @@ TStoreOptions = TypeVar('TStoreOptions')
 # redirect_uri is intentionally excluded — in MCD mode it is built
 # dynamically from the resolved domain at login time.
 INTERNAL_AUTHORIZE_PARAMS = ["client_id", "response_type",
-                             "code_challenge", "code_challenge_method", "state", "nonce", "scope"]
+                             "code_challenge", "code_challenge_method", "state", "nonce", "scope",
+                             "session_token", "anon_transfer_token"]
 
 # issued_token_type URN for a Session Transfer Token (STT).
 SESSION_TRANSFER_TOKEN_TYPE = "urn:auth0:params:oauth:token-type:session_transfer_token"
@@ -139,6 +145,7 @@ class ServerClient(Generic[TStoreOptions]):
     GRANT_TYPE_PASSKEY = "urn:okta:params:oauth:grant-type:webauthn"
     PASSKEY_REGISTER_PATH = "/passkey/register"
     PASSKEY_CHALLENGE_PATH = "/passkey/challenge"
+    PASSKEY_VERIFICATION_IDENTIFIERS = ("email", "phone")
 
     # ============================================================================
     # INITIALIZATION
@@ -155,6 +162,7 @@ class ServerClient(Generic[TStoreOptions]):
         secret: str = None,
         transaction_store=None,
         state_store=None,
+        anonymous_store=None,
         transaction_identifier: str = "_a0_tx",
         state_identifier: str = "_a0_session",
         authorization_params: Optional[dict[str, Any]] = None,
@@ -164,6 +172,7 @@ class ServerClient(Generic[TStoreOptions]):
         enterprise_connect: bool = False,
         use_mtls: bool = False,
         ssl_context: Optional[ssl.SSLContext] = None,
+        clear_anonymous_session_on_login: bool = True,
     ):
         """
         Initialize the Auth0 server client.
@@ -178,6 +187,13 @@ class ServerClient(Generic[TStoreOptions]):
             secret: Secret used for encryption
             transaction_store: Custom transaction store (defaults to MemoryTransactionStore)
             state_store: Custom state store (defaults to MemoryStateStore)
+            anonymous_store: Store for anonymous session state (server_client.anonymous.*).
+                Must be a distinct store *instance* from state_store, not merely a
+                different identifier. On a store where the identifier is used only
+                as an encryption salt rather than a location key, writing anonymous
+                state through state_store would silently overwrite the authenticated
+                session cookie. When omitted, the `.anonymous` sub-client fails
+                closed on first use rather than sharing state_store implicitly.
             transaction_identifier: Identifier for transaction data
             state_identifier: Identifier for state data
             authorization_params: Default parameters for authorization requests
@@ -198,6 +214,12 @@ class ServerClient(Generic[TStoreOptions]):
             ssl_context: TLS context carrying the client certificate and key.
                 Required when use_mtls=True. Build with ssl.create_default_context()
                 and load_cert_chain().
+            clear_anonymous_session_on_login: When True and an anonymous_store is
+                configured, the anonymous session is cleared via anonymous.logout()
+                after a successful interactive login (complete_interactive_login).
+                Defaults to True. Set to False to keep the anonymous session active
+                across the login boundary. A failure clearing the anonymous session
+                never fails the login.
 
         Raises:
             ConfigurationError: If `mfa_token_ttl` is not a positive number of seconds.
@@ -247,6 +269,11 @@ class ServerClient(Generic[TStoreOptions]):
                     "use_mtls cannot be combined with client_assertion_signing_key. "
                     "The client certificate is the sole credential under mTLS."
                 )
+            if anonymous_store is not None:
+                raise ConfigurationError(
+                    "Anonymous Sessions do not support mTLS. The AnonymousClient has no "
+                    "client-certificate credential path."
+                )
 
         self._client_id = client_id
         self._client_secret = client_secret
@@ -262,11 +289,20 @@ class ServerClient(Generic[TStoreOptions]):
         self._pushed_authorization_requests = pushed_authorization_requests  # store the flag
         self._organization = organization
         self._enterprise_connect = enterprise_connect
+        self._clear_anonymous_session_on_login = clear_anonymous_session_on_login
         self._webfinger_cache: OrderedDict[str, dict] = OrderedDict()
+
+        if anonymous_store is not None and anonymous_store is state_store:
+            raise ConfigurationError(
+                "anonymous_store must be a distinct store instance from state_store. "
+                "Passing the same instance causes anonymous and authenticated session "
+                "data to share the same storage slot, leading to silent overwrites."
+            )
 
         # Initialize stores
         self._transaction_store = transaction_store
         self._state_store = state_store
+        self._anonymous_store = anonymous_store
         self._transaction_identifier = transaction_identifier
         self._state_identifier = state_identifier
 
@@ -310,6 +346,20 @@ class ServerClient(Generic[TStoreOptions]):
             token_endpoint_resolver=self._resolve_mfa_token_endpoint if self._use_mtls else None,
         )
 
+        # Its own store, never self._state_store, so anonymous state stays isolated.
+        self._anonymous_client = AnonymousClient(
+            domain=domain,
+            client_id=self._client_id,
+            client_secret=self._client_secret,
+            anonymous_store=self._anonymous_store,
+            default_audience=self._default_authorization_params.get("audience"),
+            default_scope=self._default_authorization_params.get("scope")
+            if isinstance(self._default_authorization_params.get("scope"), str)
+            else None,
+            headers=self._telemetry_headers,
+            client_assertion_signing_key=self._client_assertion_signing_key,
+            client_assertion_signing_alg=self._client_assertion_signing_alg,
+        )
         self._passwordless_client = PasswordlessClient(self)
 
         if enterprise_connect:
@@ -813,6 +863,15 @@ class ServerClient(Generic[TStoreOptions]):
         if options.invitation:
             auth_params["invitation"] = options.invitation
 
+        # Pops close the session-fixation vector from constructor-seeded defaults.
+        auth_params.pop("session_token", None)
+        auth_params.pop("anon_transfer_token", None)
+        anon_transfer_token = await self._anonymous_client.exchange_transfer_token_for_injection(
+            origin_domain, store_options
+        )
+        if anon_transfer_token:
+            auth_params["anon_transfer_token"] = anon_transfer_token
+
         # Build the transaction data to store with domain
         transaction_data = TransactionData(
             code_verifier=code_verifier,
@@ -1076,6 +1135,7 @@ class ServerClient(Generic[TStoreOptions]):
 
         # Clean up transaction data after successful login
         await self._transaction_store.delete(transaction_identifier, options=store_options)
+        await self._clear_anonymous_session_after_login(store_options)
 
         result = {"state_data": state_data.dict()}
         if transaction_data.app_state:
@@ -1215,6 +1275,7 @@ class ServerClient(Generic[TStoreOptions]):
         }
         if transaction_data.app_state:
             result["app_state"] = transaction_data.app_state
+        await self._clear_anonymous_session_after_login(store_options)
         return result
 
     async def _establish_session_from_mfa_verify_response(
@@ -1282,6 +1343,24 @@ class ServerClient(Generic[TStoreOptions]):
             id_token_claims=claims,
             store_options=store_options,
         )
+        await self._clear_anonymous_session_after_login(store_options)
+
+    async def _clear_anonymous_session_after_login(
+        self, store_options: Optional[dict[str, Any]] = None
+    ) -> None:
+        """Clear the anonymous session after a successful interactive login.
+
+        Args:
+            store_options: Options passed to the anonymous store.
+        """
+        if not self._clear_anonymous_session_on_login:
+            return
+        if self._anonymous_store is None:
+            return
+        try:
+            await self._anonymous_client.logout(store_options)
+        except Exception:  # must not prevent login from completing  # noqa: S110
+            pass
 
     # ============================================================================
     # USER SESSION MANAGEMENT
@@ -1411,6 +1490,13 @@ class ServerClient(Generic[TStoreOptions]):
                     session_domain = self._get_session_domain(state_data)
                     if session_domain and self._normalize_url(session_domain) == self._normalize_url(domain):
                         await self._state_store.delete(self._state_identifier, store_options)
+
+        # Closes the shared-device re-injection path.
+        if self._anonymous_store is not None:
+            try:
+                await self._anonymous_client._end_session_if_active(store_options)
+            except Exception:  # must not prevent logout from completing  # noqa: S110
+                pass
 
         # Return logout URL for the current resolved domain
         logout_url = URL.create_logout_url(
@@ -1853,6 +1939,7 @@ class ServerClient(Generic[TStoreOptions]):
         state_data["domain"] = domain
 
         await self._state_store.set(self._state_identifier, state_data, store_options)
+        await self._clear_anonymous_session_after_login(store_options)
 
         result = {
             "authorization_details": token_endpoint_response.get("authorization_details")
@@ -3180,6 +3267,7 @@ class ServerClient(Generic[TStoreOptions]):
 
             # Store session
             await self._state_store.set(self._state_identifier, state_data, options=store_options)
+            await self._clear_anonymous_session_after_login(store_options)
 
             # Build result
             result = LoginWithCustomTokenExchangeResult(
@@ -3435,6 +3523,8 @@ class ServerClient(Generic[TStoreOptions]):
         organization: Optional[str] = None,
         user_metadata: Optional[dict[str, Any]] = None,
         store_options: Optional[dict[str, Any]] = None,
+        delivery_method: Optional[PasskeyDeliveryMethod] = None,
+        client_ip: Optional[str] = None,
     ) -> PasskeySignupChallengeResponse:
         """
         Step 1 of 2: Initiate a passkey signup challenge (POST /passkey/register).
@@ -3450,14 +3540,21 @@ class ServerClient(Generic[TStoreOptions]):
             user_metadata: Optional custom metadata added at the root of the request body,
                            not nested inside user_profile (per Auth0 API spec).
             store_options: Optional options for domain resolution.
+            delivery_method: Optional channel for the phone verification code, "text" or "voice".
+            client_ip: Optional end user IP address, sent as the auth0-forwarded-for header.
 
         Returns:
-            PasskeySignupChallengeResponse with auth_session and authn_params_public_key.
+            PasskeySignupChallengeResponse with auth_session, authn_params_public_key and,
+            when the connection requires verification, verification_required.
 
         Raises:
-            PasskeyError: If the challenge request fails.
+            InvalidArgumentError: If delivery_method is set to a value other than "text" or "voice".
+            PasskeyError: If the challenge request fails or the request is rate limited.
             EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
+        if delivery_method is not None and delivery_method not in ("text", "voice"):
+            raise InvalidArgumentError("delivery_method", "delivery_method must be 'text' or 'voice'")
+
         try:
             domain = await self._resolve_current_domain(store_options)
 
@@ -3473,22 +3570,29 @@ class ServerClient(Generic[TStoreOptions]):
                 body["realm"] = connection
             if resolved_org:
                 body["organization"] = resolved_org
+            if delivery_method:
+                body["delivery_method"] = delivery_method
 
             async with self._get_http_client() as client:
                 url = f"https://{domain}{self.PASSKEY_REGISTER_PATH}"
-                response = await client.post(url, json=body)
+                headers = {FORWARDED_FOR_HEADER: client_ip} if client_ip else {}
+                response = await client.post(url, json=body, headers=headers)
 
                 if response.status_code != 200:
                     try:
                         error_data = response.json()
                     except (json.JSONDecodeError, ValueError):
+                        error_data = None
+                    if not isinstance(error_data, dict):
                         raise PasskeyError(
                             PasskeyErrorCode.CHALLENGE_FAILED,
                             f"Passkey signup challenge failed with status {response.status_code}",
+                            **self._passkey_http_error_details(response),
                         )
                     raise PasskeyError(
                         error_data.get("error", PasskeyErrorCode.CHALLENGE_FAILED),
                         error_data.get("error_description", "Passkey signup challenge failed"),
+                        **self._passkey_http_error_details(response),
                     )
 
                 try:
@@ -3512,6 +3616,7 @@ class ServerClient(Generic[TStoreOptions]):
         connection: Optional[str] = None,
         organization: Optional[str] = None,
         store_options: Optional[dict[str, Any]] = None,
+        client_ip: Optional[str] = None,
     ) -> PasskeyLoginChallengeResponse:
         """
         Step 1 of 2: Initiate a passkey login challenge (POST /passkey/challenge).
@@ -3520,18 +3625,32 @@ class ServerClient(Generic[TStoreOptions]):
         then call signin_with_passkey() with the auth_session and credential result.
 
         Args:
-            username: Optional username hint for conditional UI.
+            username: Deprecated and ignored. Auth0 rejects ``username`` on the
+                passkey login challenge (the user is identified by the selected
+                credential, not by a supplied username), so it is never forwarded.
+                Retained for backward compatibility and will be removed in a future
+                major release. Passing it emits a DeprecationWarning.
             connection: Auth0 database connection name (realm).
             organization: Auth0 organization ID or name.
             store_options: Optional options for domain resolution.
+            client_ip: Optional end user IP address, sent as the auth0-forwarded-for header.
 
         Returns:
             PasskeyLoginChallengeResponse with auth_session and authn_params_public_key.
 
         Raises:
-            PasskeyError: If the challenge request fails.
+            PasskeyError: If the challenge request fails or the request is rate limited.
             EnterpriseConnectError: If the client is configured for Enterprise Connect.
         """
+        if username is not None:
+            warnings.warn(
+                "The 'username' argument to passkey_login_challenge is ignored: Auth0 "
+                "rejects 'username' on the passkey login challenge (the user is "
+                "identified by the selected credential). It is retained for backward "
+                "compatibility and will be removed in a future major release.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         try:
             domain = await self._resolve_current_domain(store_options)
 
@@ -3539,8 +3658,6 @@ class ServerClient(Generic[TStoreOptions]):
             body: dict[str, Any] = {"client_id": self._client_id}
             if self._client_secret:
                 body["client_secret"] = self._client_secret
-            if username:
-                body["username"] = username
             if connection:
                 body["realm"] = connection
             if resolved_org:
@@ -3548,19 +3665,24 @@ class ServerClient(Generic[TStoreOptions]):
 
             async with self._get_http_client() as client:
                 url = f"https://{domain}{self.PASSKEY_CHALLENGE_PATH}"
-                response = await client.post(url, json=body)
+                headers = {FORWARDED_FOR_HEADER: client_ip} if client_ip else {}
+                response = await client.post(url, json=body, headers=headers)
 
                 if response.status_code != 200:
                     try:
                         error_data = response.json()
                     except (json.JSONDecodeError, ValueError):
+                        error_data = None
+                    if not isinstance(error_data, dict):
                         raise PasskeyError(
                             PasskeyErrorCode.CHALLENGE_FAILED,
                             f"Passkey login challenge failed with status {response.status_code}",
+                            **self._passkey_http_error_details(response),
                         )
                     raise PasskeyError(
                         error_data.get("error", PasskeyErrorCode.CHALLENGE_FAILED),
                         error_data.get("error_description", "Passkey login challenge failed"),
+                        **self._passkey_http_error_details(response),
                     )
 
                 try:
@@ -3578,6 +3700,24 @@ class ServerClient(Generic[TStoreOptions]):
                 raise
             raise PasskeyError(PasskeyErrorCode.CHALLENGE_FAILED, "Passkey login challenge failed", e) from e
 
+    @staticmethod
+    def _passkey_http_error_details(response) -> dict:
+        try:
+            retry_after = int(response.headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            retry_after = None  # missing, an HTTP date, or not a number
+        if retry_after is not None and retry_after < 0:
+            retry_after = None
+        return {"status_code": response.status_code, "retry_after": retry_after}
+
+    @staticmethod
+    def _is_dpop_nonce_challenge(response) -> bool:
+        try:
+            data = response.json()
+        except ValueError:
+            return False
+        return isinstance(data, dict) and data.get("error") in ("use_dpop_nonce", "invalid_dpop_proof")
+
     async def signin_with_passkey(
         self,
         auth_session: str,
@@ -3588,6 +3728,8 @@ class ServerClient(Generic[TStoreOptions]):
         scope: Optional[str] = None,
         audience: Optional[str] = None,
         dpop_key: Optional["jwk.JWK"] = None,
+        verification: Optional[dict[str, Optional[str]]] = None,
+        client_ip: Optional[str] = None,
     ) -> PasskeyLoginResult:
         """
         Completes passkey authentication by exchanging the WebAuthn assertion
@@ -3608,6 +3750,8 @@ class ServerClient(Generic[TStoreOptions]):
             dpop_key: Optional EC P-256 JWK for DPoP-bound token exchange. When provided,
                       attaches a DPoP proof header so Auth0 issues a DPoP-bound token
                       (token_type: DPoP). Required when the tenant mandates DPoP binding.
+            verification: Optional signup codes keyed by "email" or "phone", not used for login.
+            client_ip: Optional end user IP address, sent as the auth0-forwarded-for header.
 
         Returns:
             PasskeyLoginResult containing state_data with user claims and token sets,
@@ -3617,7 +3761,13 @@ class ServerClient(Generic[TStoreOptions]):
             MissingRequiredArgumentError: If auth_session or authn_response is missing.
             ConfigurationError: If dpop_key is combined with use_mtls. DPoP and mTLS
                 use incompatible token-binding mechanisms and cannot be used together.
-            PasskeyError: If token exchange or session creation fails.
+            InvalidArgumentError: If verification has a key other than "email" or "phone",
+                or a code that is not a string.
+            PasskeyError: If token exchange or session creation fails, or the request is
+                rate limited.
+            MfaRequiredError: If the tenant requires step-up MFA after the passkey sign-in.
+            ApiError: If the ID token fails signature, audience, expiry or JWKS validation.
+            IssuerValidationError: If the ID token issuer does not match the tenant.
             OrganizationTokenValidationError: If an organization was requested but the
                 token response included no ID token, or the ID token's org claim does
                 not match.
@@ -3633,6 +3783,22 @@ class ServerClient(Generic[TStoreOptions]):
                 "differently. DPoP would take precedence and the token would not be "
                 "certificate-bound."
             )
+        if verification is not None and not isinstance(verification, dict):
+            raise InvalidArgumentError(
+                "verification", "verification must be a dict keyed by 'email' or 'phone'"
+            )
+        verification_codes: dict[str, str] = {}
+        for identifier, code in (verification or {}).items():
+            if identifier not in self.PASSKEY_VERIFICATION_IDENTIFIERS:
+                raise InvalidArgumentError(
+                    "verification", "verification keys must be 'email' or 'phone'"
+                )
+            if code is not None and not isinstance(code, str):
+                raise InvalidArgumentError(
+                    "verification", f"the '{identifier}' verification code must be a string"
+                )
+            if code and code.strip():
+                verification_codes[identifier] = code
 
         try:
             domain = await self._resolve_current_domain(store_options)
@@ -3661,23 +3827,24 @@ class ServerClient(Generic[TStoreOptions]):
                 body["scope"] = scope
             if audience:
                 body["audience"] = audience
+            if verification_codes:
+                body["verification"] = verification_codes
 
             async with self._get_http_client() as client:
-                headers = {}
+                headers = {FORWARDED_FOR_HEADER: client_ip} if client_ip else {}
                 if dpop_key is not None:
                     headers["DPoP"] = make_dpop_proof_for_token_endpoint(
                         dpop_key, "POST", token_endpoint
                     )
                 response = await client.post(token_endpoint, json=body, headers=headers)
 
-                # RFC 9449 — the authorization server signals a required nonce
-                # with HTTP 400 + error="use_dpop_nonce" + DPoP-Nonce. Accept
-                # 401 as well so the retry holds against servers that mirror the
-                # resource-server status.
+                # RFC 9449 nonce challenge: HTTP 400 or 401 with error use_dpop_nonce or
+                # invalid_dpop_proof (expired proof) and DPoP-Nonce.
                 if (
                     dpop_key is not None
                     and response.status_code in (400, 401)
                     and response.headers.get("DPoP-Nonce")
+                    and self._is_dpop_nonce_challenge(response)
                 ):
                     nonce = response.headers["DPoP-Nonce"]
                     headers["DPoP"] = make_dpop_proof_for_token_endpoint(
@@ -3689,9 +3856,12 @@ class ServerClient(Generic[TStoreOptions]):
                     try:
                         error_data = response.json()
                     except (json.JSONDecodeError, ValueError):
+                        error_data = None
+                    if not isinstance(error_data, dict):
                         raise PasskeyError(
                             PasskeyErrorCode.TOKEN_EXCHANGE_FAILED,
                             f"Passkey token exchange failed with status {response.status_code}",
+                            **self._passkey_http_error_details(response),
                         )
                     error_code = error_data.get("error", PasskeyErrorCode.TOKEN_EXCHANGE_FAILED)
                     if error_code == "mfa_required":
@@ -3709,6 +3879,9 @@ class ServerClient(Generic[TStoreOptions]):
                     raise PasskeyError(
                         error_code,
                         error_data.get("error_description", "Passkey token exchange failed"),
+                        auth_session=error_data.get("auth_session"),
+                        verification_required=error_data.get("verification_required"),
+                        **self._passkey_http_error_details(response),
                     )
 
                 try:
@@ -3798,6 +3971,7 @@ class ServerClient(Generic[TStoreOptions]):
             )
 
             await self._state_store.set(self._state_identifier, state_data, options=store_options)
+            await self._clear_anonymous_session_after_login(store_options)
 
             return PasskeyLoginResult(state_data=state_data.model_dump())
 
@@ -3932,6 +4106,15 @@ class ServerClient(Generic[TStoreOptions]):
             invitation=options.invitation,
         )
         return await self.start_interactive_login(login_options, store_options)
+
+    # ============================================================================
+    # ANONYMOUS SESSIONS
+    # ============================================================================
+
+    @property
+    def anonymous(self) -> AnonymousClient:
+        """Access the anonymous sessions client for pre-login anon@ identity operations."""
+        return self._anonymous_client
 
 
 async def is_federated_domain(domain: str, email_domain: str, timeout: float = 5.0) -> bool:
