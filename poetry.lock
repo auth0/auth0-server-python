@@ -905,18 +905,18 @@ drafts = ["pycryptodome"]
 
 [[package]]
 name = "jwcrypto"
-version = "1.5.7"
+version = "1.6.3"
 description = "Implementation of JOSE Web standards"
 optional = false
-python-versions = ">=3.8"
+python-versions = ">=3.9"
 groups = ["main"]
 files = [
-    {file = "jwcrypto-1.5.7-py3-none-any.whl", hash = "sha256:729463fefe28b6de5cf1ebfda3e94f1a1b41d2799148ef98a01cb9678ebe2bb0"},
-    {file = "jwcrypto-1.5.7.tar.gz", hash = "sha256:70204d7cca406eda8c82352e3c41ba2d946610dafd19e54403f0a1f4f18633c6"},
+    {file = "jwcrypto-1.6.3-py3-none-any.whl", hash = "sha256:36c4e1a187a034b7f14172c88970d8c6e0cdbc411eef1adcd6bf289ec2ae7598"},
+    {file = "jwcrypto-1.6.3.tar.gz", hash = "sha256:a1e7c6bfffc40c57e2994271834eed1ba87184b1c211a1c817a28ecc88b0f569"},
 ]
 
 [package.dependencies]
-cryptography = ">=3.4"
+cryptography = ">=39.0.0"
 typing_extensions = ">=4.5.0"
 
 [[package]]
@@ -2058,4 +2058,4 @@ type = ["pytest-mypy"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10"
-content-hash = "fb9e88c2ecd362d13592422f1b88a3981a0fcea082df6075505fc96b1fa7853f"
+content-hash = "de1ab7f56ad41069620c2d18ed37d75929fba780d137696bc1af8394c8fff07f"
