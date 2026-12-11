@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "auth0-server-python"
-version = "1.0.0b19"
+version = "1.0.0b20"
 description = "Auth0 server-side Python SDK"
 readme = "README.md"
 authors = ["Auth0 <support@okta.com>"]
@@ -17,7 +17,11 @@ pyjwt = ">=2.8.0"
 authlib = "^1.2"
 httpx = "^0.28.1"
 pydantic = "^2.10.6"
-jwcrypto = "^1.5.7"
+jwcrypto = "^1.6.3"
+
+[tool.poetry.group.docs.dependencies]
+sphinx = ">=7.4,<9"
+sphinx-autoapi = ">=3.4,<4"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^7.2"
