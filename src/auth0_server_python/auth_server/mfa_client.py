@@ -3,12 +3,19 @@ MFA Client for auth0-server-python SDK.
 Handles Multi-Factor Authentication operations against the Auth0 MFA API.
 """
 
+import json
+import ssl
 import time
-from typing import Any, Callable, Optional, Union
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import httpx
 
 from auth0_server_python.auth_schemes.bearer_auth import BearerAuth
+from auth0_server_python.auth_schemes.dpop_auth import make_dpop_proof_for_token_endpoint
+
+if TYPE_CHECKING:
+    from jwcrypto import jwk
 from auth0_server_python.auth_types import (
     AuthenticatorResponse,
     ChallengeResponse,
@@ -23,6 +30,7 @@ from auth0_server_python.auth_types import (
 )
 from auth0_server_python.encryption.encrypt import decrypt, encrypt
 from auth0_server_python.error import (
+    ConfigurationError,
     DomainResolverError,
     MfaChallengeError,
     MfaEnrollmentError,
@@ -38,6 +46,7 @@ from auth0_server_python.utils.helpers import (
 )
 
 DEFAULT_MFA_TOKEN_TTL = 300  # 5 minutes
+MFA_PENDING_IDENTIFIER = "_a0_mfa_pending"
 
 
 class MfaClient:
@@ -47,9 +56,9 @@ class MfaClient:
     Provides methods for listing authenticators, enrolling new authenticators,
     deleting authenticators, challenging authenticators, and verifying MFA codes.
 
-    All API operations require a raw mfa_token. If the token was encrypted
-    (e.g. from MfaRequiredError raised by get_access_token()), use
-    decrypt_mfa_token() first to obtain the raw token.
+    All public API methods accept an encrypted mfa_token (as issued by
+    MfaRequiredError) and decrypt it internally. Callers never handle the
+    raw Auth0 mfa_token directly.
     """
 
     def __init__(
@@ -60,7 +69,15 @@ class MfaClient:
         secret: str,
         state_store=None,
         state_identifier: str = "_a0_session",
-        headers: Optional[dict[str, str]] = None
+        headers: Optional[dict[str, str]] = None,
+        session_establisher: Optional[
+            Callable[..., Awaitable[None]]
+        ] = None,
+        mfa_token_ttl: int = DEFAULT_MFA_TOKEN_TTL,
+        apply_client_authentication: Optional[Callable] = None,
+        use_mtls: bool = False,
+        ssl_context: Optional[ssl.SSLContext] = None,
+        token_endpoint_resolver: Optional[Callable[..., Awaitable[str]]] = None,
     ):
         if callable(domain):
             self._domain = None
@@ -74,11 +91,28 @@ class MfaClient:
         self._state_store = state_store
         self._state_identifier = state_identifier
         self._headers = headers or {}
+        self._session_establisher = session_establisher
+        if mfa_token_ttl <= 0:
+            raise ConfigurationError("mfa_token_ttl must be a positive number of seconds")
+        self._mfa_token_ttl = mfa_token_ttl
+        self._apply_client_authentication = apply_client_authentication
+        self._use_mtls = use_mtls
+        self._ssl_context = ssl_context
+        self._token_endpoint_resolver = token_endpoint_resolver
 
     def _get_http_client(self, **kwargs) -> httpx.AsyncClient:
         """Return an httpx.AsyncClient with default headers injected."""
         headers = {**kwargs.pop("headers", {}), **self._headers}
+        if self._use_mtls and "verify" not in kwargs:
+            kwargs["verify"] = self._ssl_context
         return httpx.AsyncClient(headers=headers, **kwargs)
+
+    def _apply_mfa_client_authentication(self, body: dict, base_url: str) -> None:
+        """Add client authentication to an MFA request body (client_secret or client assertion)."""
+        if self._apply_client_authentication:
+            self._apply_client_authentication(body, f"{base_url}/", in_body=True)
+        elif self._client_secret:
+            body["client_secret"] = self._client_secret
 
     async def _resolve_base_url(
         self,
@@ -130,12 +164,102 @@ class MfaClient:
         except Exception:
             raise MfaTokenInvalidError()
 
-        # Check TTL
         elapsed = int(time.time()) - context.created_at
-        if elapsed > DEFAULT_MFA_TOKEN_TTL:
+        if elapsed > self._mfa_token_ttl:
             raise MfaTokenExpiredError()
 
         return context
+
+    # ============================================================================
+    # MFA STATE
+    # ============================================================================
+
+    @staticmethod
+    def _parse_error_body(response: httpx.Response) -> dict[str, Any]:
+        """
+        Parse an error response body as JSON.
+
+        Falls back to a status-coded stub when the body is not JSON (e.g. a
+        gateway 502/504 HTML page), so the caller always gets a readable dict
+        rather than a JSON-parser exception folded into the message.
+
+        Args:
+            response: The HTTP error response to parse.
+
+        Returns:
+            The parsed JSON object, or a stub dict whose 'error_description'
+            names the HTTP status when the body is not a JSON object.
+        """
+        try:
+            data = response.json()
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            return {
+                "error_description": f"Request failed with status {response.status_code}",
+            }
+        return data
+
+    async def _raise_mfa_required(
+        self,
+        error_data: dict[str, Any],
+        *,
+        audience: str,
+        scope: str,
+        default_description: str,
+        store_pending: bool = False,
+        store_options: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """
+        Encrypt the server-issued mfa_token and raise MfaRequiredError.
+
+        Shared by every site that handles an `mfa_required` response so the
+        encrypt-then-raise behaviour cannot drift between entry points.
+
+        Args:
+            error_data: The parsed `mfa_required` error body from Auth0.
+            audience: Audience to bind into the encrypted token context.
+            scope: Scope to bind into the encrypted token context.
+            default_description: Message used when the response omits
+                'error_description'.
+            store_pending: When True, persist the encrypted token to the state
+                store before raising (the passkey grant does; the refresh-token
+                path relies on its get_access_token caller instead).
+            store_options: Optional options passed to the State Store.
+
+        Returns:
+            None. Returns without raising only when the response carries no
+            mfa_token, so the caller can fall through to its own typed error.
+
+        Raises:
+            MfaRequiredError: When the response carries an mfa_token.
+        """
+        raw_mfa_token = error_data.get("mfa_token")
+        if not raw_mfa_token:
+            return
+        mfa_requirements_data = error_data.get("mfa_requirements")
+        mfa_requirements = (
+            MfaRequirements(**mfa_requirements_data) if mfa_requirements_data else None
+        )
+        encrypted_token = self._encrypt_mfa_token(
+            raw_mfa_token=raw_mfa_token,
+            audience=audience,
+            scope=scope,
+            mfa_requirements=mfa_requirements,
+        )
+        if store_pending and self._state_store:
+            # Persist the in-progress MFA token so challenge and verify can
+            # proceed without the client carrying the token.
+            await self._state_store.set(
+                MFA_PENDING_IDENTIFIER,
+                {"mfa_token": encrypted_token},
+                options=store_options,
+            )
+        raise MfaRequiredError(
+            error_data.get("error_description", default_description),
+            mfa_token=encrypted_token,
+            mfa_requirements=mfa_requirements,
+        )
 
     # ============================================================================
     # MFA API OPERATIONS
@@ -159,7 +283,10 @@ class MfaClient:
         Raises:
             MfaListAuthenticatorsError: When the request fails.
         """
-        mfa_token = options["mfa_token"]
+        mfa_token = options.get("mfa_token")
+        if not mfa_token:
+            raise MfaTokenInvalidError()
+        context = self.decrypt_mfa_token(mfa_token)
         base_url = await self._resolve_base_url(store_options)
         url = f"{base_url}/mfa/authenticators"
 
@@ -167,11 +294,11 @@ class MfaClient:
             async with self._get_http_client() as client:
                 response = await client.get(
                     url,
-                    auth=BearerAuth(mfa_token)
+                    auth=BearerAuth(context.mfa_token)
                 )
 
                 if response.status_code != 200:
-                    error_data = response.json()
+                    error_data = self._parse_error_body(response)
                     raise MfaListAuthenticatorsError(
                         error_data.get("error_description", "Failed to list authenticators"),
                         error_data
@@ -184,8 +311,8 @@ class MfaClient:
             raise
         except Exception as e:
             raise MfaListAuthenticatorsError(
-                f"Unexpected error listing authenticators: {str(e)}"
-            )
+                "Unexpected error listing authenticators"
+            ) from e
 
     async def enroll_authenticator(
         self,
@@ -207,7 +334,10 @@ class MfaClient:
         Raises:
             MfaEnrollmentError: When enrollment fails.
         """
-        mfa_token = options["mfa_token"]
+        mfa_token = options.get("mfa_token")
+        if not mfa_token:
+            raise MfaTokenInvalidError()
+        context = self.decrypt_mfa_token(mfa_token)
         factor_type = options["factor_type"]
         base_url = await self._resolve_base_url(store_options)
         url = f"{base_url}/mfa/associate"
@@ -243,12 +373,12 @@ class MfaClient:
                 response = await client.post(
                     url,
                     json=body,
-                    auth=BearerAuth(mfa_token),
+                    auth=BearerAuth(context.mfa_token),
                     headers={"Content-Type": "application/json"}
                 )
 
                 if response.status_code != 200:
-                    error_data = response.json()
+                    error_data = self._parse_error_body(response)
                     raise MfaEnrollmentError(
                         error_data.get("error_description", "Failed to enroll authenticator"),
                         error_data
@@ -270,8 +400,8 @@ class MfaClient:
             raise
         except Exception as e:
             raise MfaEnrollmentError(
-                f"Unexpected error enrolling authenticator: {str(e)}"
-            )
+                "Unexpected error enrolling authenticator"
+            ) from e
 
     async def challenge_authenticator(
         self,
@@ -291,8 +421,12 @@ class MfaClient:
 
         Raises:
             MfaChallengeError: When the challenge fails.
+            ConfigurationError: If neither client_secret nor client_assertion_signing_key is configured.
         """
-        mfa_token = options["mfa_token"]
+        mfa_token = options.get("mfa_token")
+        if not mfa_token:
+            raise MfaTokenInvalidError()
+        context = self.decrypt_mfa_token(mfa_token)
         factor_type = options["factor_type"]
         base_url = await self._resolve_base_url(store_options)
         url = f"{base_url}/mfa/challenge"
@@ -308,11 +442,11 @@ class MfaClient:
             )
 
         body: dict[str, Any] = {
-            "mfa_token": mfa_token,
+            "mfa_token": context.mfa_token,
             "client_id": self._client_id,
-            "client_secret": self._client_secret,
             "challenge_type": challenge_type
         }
+        self._apply_mfa_client_authentication(body, base_url)
 
         if "authenticator_id" in options and options["authenticator_id"]:
             body["authenticator_id"] = options["authenticator_id"]
@@ -326,7 +460,7 @@ class MfaClient:
                 )
 
                 if response.status_code != 200:
-                    error_data = response.json()
+                    error_data = self._parse_error_body(response)
                     raise MfaChallengeError(
                         error_data.get("error_description", "Failed to challenge authenticator"),
                         error_data
@@ -339,13 +473,14 @@ class MfaClient:
             raise
         except Exception as e:
             raise MfaChallengeError(
-                f"Unexpected error challenging authenticator: {str(e)}"
-            )
+                "Unexpected error challenging authenticator"
+            ) from e
 
     async def verify(
         self,
         options: dict[str, Any],
-        store_options: Optional[dict[str, Any]] = None
+        store_options: Optional[dict[str, Any]] = None,
+        dpop_key: Optional["jwk.JWK"] = None,
     ) -> MfaVerifyResponse:
         """
         Verifies an MFA code and completes authentication.
@@ -365,22 +500,39 @@ class MfaClient:
                 - 'audience': str (optional, required if persist=True) - Audience for token_set
                 - 'scope': str (optional) - Scope for token_set
             store_options: Optional options passed to the State Store (e.g. request/response).
+            dpop_key: Optional EC P-256 JWK to DPoP-bind the token. Pass the same
+                key used at login (e.g. given to signin_with_passkey) to preserve
+                the sender constraint through step-up. Never stored by the SDK.
 
         Returns:
             MfaVerifyResponse with access_token, token_type, etc.
 
         Raises:
-            MfaVerifyError: When verification fails.
+            MfaVerifyError: When verification fails, or when dpop_key was supplied
+                but the server returned an unbound (Bearer) token.
             MfaRequiredError: When chained MFA is required.
+            ConfigurationError: If dpop_key is combined with use_mtls. DPoP and mTLS
+                use incompatible token-binding mechanisms and cannot be used together.
+            ConfigurationError: If neither client_secret nor client_assertion_signing_key is configured.
         """
-        mfa_token = options["mfa_token"]
+        if self._use_mtls and dpop_key is not None:
+            raise ConfigurationError(
+                "dpop_key cannot be combined with use_mtls. DPoP and mTLS bind tokens "
+                "differently. DPoP would take precedence and the token would not be "
+                "certificate-bound."
+            )
+        mfa_token = options.get("mfa_token")
+        if not mfa_token:
+            raise MfaTokenInvalidError()
+        context = self.decrypt_mfa_token(mfa_token)
 
-        # Determine grant type and build body
+        base_url = await self._resolve_base_url(store_options)
+
         body: dict[str, Any] = {
             "client_id": self._client_id,
-            "client_secret": self._client_secret,
-            "mfa_token": mfa_token
+            "mfa_token": context.mfa_token
         }
+        self._apply_mfa_client_authentication(body, base_url)
 
         if "otp" in options:
             body["grant_type"] = "http://auth0.com/oauth/grant-type/mfa-otp"
@@ -399,32 +551,50 @@ class MfaClient:
             )
 
         try:
-            base_url = await self._resolve_base_url(store_options)
-            token_endpoint = f"{base_url}/oauth/token"
+            if self._use_mtls and self._token_endpoint_resolver:
+                token_endpoint = await self._token_endpoint_resolver(store_options)
+            else:
+                token_endpoint = f"{base_url}/oauth/token"
 
             async with self._get_http_client() as client:
+                headers = {"Content-Type": "application/x-www-form-urlencoded"}
+                if dpop_key is not None:
+                    headers["DPoP"] = make_dpop_proof_for_token_endpoint(
+                        dpop_key, "POST", token_endpoint
+                    )
                 response = await client.post(
                     token_endpoint,
                     data=body,
-                    headers={"Content-Type": "application/x-www-form-urlencoded"}
+                    headers=headers
                 )
 
+                # Rebuild the proof with the nonce and retry once.
+                if (
+                    dpop_key is not None
+                    and response.status_code in (400, 401)
+                    and response.headers.get("DPoP-Nonce")
+                ):
+                    nonce = response.headers["DPoP-Nonce"]
+                    headers["DPoP"] = make_dpop_proof_for_token_endpoint(
+                        dpop_key, "POST", token_endpoint, nonce=nonce
+                    )
+                    response = await client.post(
+                        token_endpoint,
+                        data=body,
+                        headers=headers
+                    )
+
                 if response.status_code != 200:
-                    error_data = response.json()
+                    error_data = self._parse_error_body(response)
 
-                    # Handle chained MFA — token is raw; encryption is the
-                    # framework SDK's responsibility (see ServerClient.get_access_token).
                     if error_data.get("error") == "mfa_required":
-                        new_mfa_token = error_data.get("mfa_token")
-                        mfa_requirements_data = error_data.get("mfa_requirements")
-                        mfa_requirements = None
-                        if mfa_requirements_data:
-                            mfa_requirements = MfaRequirements(**mfa_requirements_data)
-
-                        raise MfaRequiredError(
-                            error_data.get("error_description", "Additional MFA factor required"),
-                            mfa_token=new_mfa_token,
-                            mfa_requirements=mfa_requirements
+                        # Chained MFA: re-encrypt the new token with the original
+                        # audience/scope from the incoming context before raising.
+                        await self._raise_mfa_required(
+                            error_data,
+                            audience=context.audience,
+                            scope=context.scope,
+                            default_description="Additional MFA factor required",
                         )
 
                     raise MfaVerifyError(
@@ -435,11 +605,23 @@ class MfaClient:
                 token_response = response.json()
                 verify_response = MfaVerifyResponse(**token_response)
 
-                # Persist tokens to state store if requested
+                # Reject a Bearer downgrade when a DPoP token was requested
+                # (RFC 9449: a bound token has token_type "DPoP").
+                token_is_dpop = verify_response.token_type.lower() == "dpop"
+                if dpop_key is not None and not token_is_dpop:
+                    raise MfaVerifyError(
+                        "DPoP token binding failed: expected token_type 'DPoP', "
+                        f"got '{verify_response.token_type}'"
+                    )
+
+                # Clear the in-progress MFA state after successful verification.
+                if self._state_store:
+                    await self._state_store.delete(MFA_PENDING_IDENTIFIER, store_options)
+
                 if options.get("persist") and self._state_store:
                     await self._persist_mfa_tokens(
                         verify_response=verify_response,
-                        options=options,
+                        options={**options, "audience": options.get("audience") or context.audience, "scope": options.get("scope") or context.scope},
                         store_options=store_options
                     )
 
@@ -449,8 +631,8 @@ class MfaClient:
             raise
         except Exception as e:
             raise MfaVerifyError(
-                f"Unexpected error during MFA verification: {str(e)}"
-            )
+                "Unexpected error during MFA verification"
+            ) from e
 
     async def _persist_mfa_tokens(
         self,
@@ -486,6 +668,14 @@ class MfaClient:
             )
 
             if not state_data:
+                if self._session_establisher:
+                    await self._session_establisher(
+                        verify_response=verify_response,
+                        audience=audience,
+                        scope=scope,
+                        store_options=store_options,
+                    )
+                    return
                 raise MfaVerifyError(
                     "No existing session found to update with MFA tokens"
                 )
@@ -524,5 +714,5 @@ class MfaClient:
             raise
         except Exception as e:
             raise MfaVerifyError(
-                f"Failed to persist MFA tokens to state store: {str(e)}"
-            )
+                "Failed to persist MFA tokens to state store"
+            ) from e
