@@ -5,7 +5,7 @@ These Pydantic models provide type safety and validation for all SDK data struct
 
 import re
 import warnings
-from typing import Any, Literal, Optional, Union
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -50,24 +50,24 @@ class UserClaims(BaseModel):
     """
 
     sub: str
-    name: Optional[str] = None
-    nickname: Optional[str] = None
-    given_name: Optional[str] = None
-    family_name: Optional[str] = None
-    picture: Optional[str] = None
-    email: Optional[str] = None
-    email_verified: Optional[bool] = None
-    org_id: Optional[str] = None
-    org_name: Optional[str] = None
+    name: str | None = None
+    nickname: str | None = None
+    given_name: str | None = None
+    family_name: str | None = None
+    picture: str | None = None
+    email: str | None = None
+    email_verified: bool | None = None
+    org_id: str | None = None
+    org_name: str | None = None
     # IPSIE SL1 claim: upstream IdP-asserted RP session ceiling (Unix seconds).
-    session_expiry: Optional[int] = None
+    session_expiry: int | None = None
 
     class Config:
         extra = "allow"  # Allow additional fields not defined in the model
 
     @field_validator("session_expiry", mode="before")
     @classmethod
-    def _sanitize_session_expiry(cls, value: Any) -> Optional[int]:
+    def _sanitize_session_expiry(cls, value: Any) -> int | None:
         if isinstance(value, bool) or not isinstance(value, int):
             return None
         if value <= 0 or value >= SESSION_EXPIRY_MAX_PLAUSIBLE:
@@ -83,7 +83,7 @@ class TokenSet(BaseModel):
 
     audience: str
     access_token: str
-    scope: Optional[str] = None
+    scope: str | None = None
     expires_at: int
 
 
@@ -108,7 +108,7 @@ class InternalStateData(BaseModel):
     # IPSIE session_expiry ceiling (Unix seconds), stamped at session creation
     # from the ID token's session_expiry claim. None when the upstream IdP did
     # not assert one — in which case existing session behavior is unchanged.
-    session_expires_at: Optional[int] = None
+    session_expires_at: int | None = None
 
 
 class SessionData(BaseModel):
@@ -117,12 +117,12 @@ class SessionData(BaseModel):
     Contains user information and tokens.
     """
 
-    user: Optional[UserClaims] = None
-    id_token: Optional[str] = None
-    refresh_token: Optional[str] = None
+    user: UserClaims | None = None
+    id_token: str | None = None
+    refresh_token: str | None = None
     token_sets: list[TokenSet] = Field(default_factory=list)
     connection_token_sets: list[ConnectionTokenSet] = Field(default_factory=list)
-    domain: Optional[str] = None
+    domain: str | None = None
 
     class Config:
         extra = "allow"  # Allow additional fields not defined in the model
@@ -143,15 +143,15 @@ class TransactionData(BaseModel):
     Used during the authorization code flow to correlate requests.
     """
 
-    audience: Optional[str] = None
+    audience: str | None = None
     # Interactive login sets this for PKCE. The passwordless magic-link
     # transaction has no verifier (plain auth-code exchange), so it stays None.
-    code_verifier: Optional[str] = None
-    app_state: Optional[Any] = None
-    auth_session: Optional[str] = None
-    redirect_uri: Optional[str] = None
-    domain: Optional[str] = None
-    organization: Optional[str] = None
+    code_verifier: str | None = None
+    app_state: Any | None = None
+    auth_session: str | None = None
+    redirect_uri: str | None = None
+    domain: str | None = None
+    organization: str | None = None
 
     class Config:
         extra = "allow"  # Allow additional fields not defined in the model
@@ -165,7 +165,7 @@ class LogoutTokenClaims(BaseModel):
 
     sub: str
     sid: str
-    iss: Optional[str] = None
+    iss: str | None = None
 
 
 class EncryptedStoreOptions(BaseModel):
@@ -186,13 +186,13 @@ class ServerClientOptionsBase(BaseModel):
     domain: str
     client_id: str
     client_secret: str
-    client_assertion_signing_key: Optional[str] = None
-    client_assertion_signing_alg: Optional[str] = None
-    authorization_params: Optional[dict[str, Any]] = Field(default_factory=dict)
-    transaction_identifier: Optional[str] = "_a0_tx"
-    state_identifier: Optional[str] = "_a0_session"
-    custom_fetch: Optional[Any] = None  # Function type hint would be more complex
-    organization: Optional[str] = None
+    client_assertion_signing_key: str | None = None
+    client_assertion_signing_alg: str | None = None
+    authorization_params: dict[str, Any] | None = Field(default_factory=dict)
+    transaction_identifier: str | None = "_a0_tx"
+    state_identifier: str | None = "_a0_session"
+    custom_fetch: Any | None = None  # Function type hint would be more complex
+    organization: str | None = None
 
 
 class ServerClientOptionsWithSecret(ServerClientOptionsBase):
@@ -202,7 +202,7 @@ class ServerClientOptionsWithSecret(ServerClientOptionsBase):
     """
 
     secret: str
-    state_absolute_duration: Optional[int] = 259200  # 3 days in seconds
+    state_absolute_duration: int | None = 259200  # 3 days in seconds
 
 
 class StartInteractiveLoginOptions(BaseModel):
@@ -211,11 +211,11 @@ class StartInteractiveLoginOptions(BaseModel):
     Configures how the authorization request is constructed.
     """
 
-    pushed_authorization_requests: Optional[bool] = False
-    app_state: Optional[Any] = None
-    authorization_params: Optional[dict[str, Any]] = None
-    organization: Optional[str] = None
-    invitation: Optional[str] = None
+    pushed_authorization_requests: bool | None = False
+    app_state: Any | None = None
+    authorization_params: dict[str, Any] | None = None
+    organization: str | None = None
+    invitation: str | None = None
 
 
 class StartEnterpriseLoginOptions(StartInteractiveLoginOptions):
@@ -233,8 +233,8 @@ class LogoutOptions(BaseModel):
     Configures how the logout request is constructed.
     """
 
-    return_to: Optional[str] = None
-    federated: Optional[bool] = False
+    return_to: str | None = None
+    federated: bool | None = False
 
 
 class CreateAnonymousSessionOptions(BaseModel):
@@ -242,9 +242,9 @@ class CreateAnonymousSessionOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    audience: Optional[str] = None
-    scope: Optional[str] = None
-    metadata: Optional[dict[str, Any]] = None
+    audience: str | None = None
+    scope: str | None = None
+    metadata: dict[str, Any] | None = None
 
 
 class AuthorizationParameters(BaseModel):
@@ -253,15 +253,15 @@ class AuthorizationParameters(BaseModel):
     Based on standard OAuth2/OIDC parameters.
     """
 
-    scope: Optional[str] = None
-    audience: Optional[str] = None
-    redirect_uri: Optional[str] = None
+    scope: str | None = None
+    audience: str | None = None
+    redirect_uri: str | None = None
     # Auth0 Experiment Center (A/B testing) override params, applied to this request only.
     # Pass any of them to hint a specific experiment, variation, or segment instead of the
     # automatic assignment. These are optional override hints, not a strict contract.
-    experiment_id: Optional[str] = None
-    variation_id: Optional[str] = None
-    segment_id: Optional[str] = None
+    experiment_id: str | None = None
+    variation_id: str | None = None
+    segment_id: str | None = None
 
     class Config:
         extra = "allow"  # Allow additional OAuth parameters
@@ -274,10 +274,10 @@ class AuthorizationDetails(BaseModel):
     """
 
     type: str
-    actions: Optional[list[str]] = None
-    locations: Optional[list[str]] = None
-    datatypes: Optional[list[str]] = None
-    identifier: Optional[str] = None
+    actions: list[str] | None = None
+    locations: list[str] | None = None
+    datatypes: list[str] | None = None
+    identifier: str | None = None
 
     class Config:
         extra = "allow"  # Allow additional fields not defined in the model
@@ -290,7 +290,7 @@ class LoginBackchannelOptions(BaseModel):
 
     binding_message: str
     login_hint: dict[str, str]  # Should contain a 'sub' field
-    authorization_params: Optional[dict[str, Any]] = None
+    authorization_params: dict[str, Any] | None = None
 
     class Config:
         extra = "allow"  # Allow additional fields not defined in the model
@@ -301,7 +301,7 @@ class LoginBackchannelResult(BaseModel):
     Result from Client-Initiated Backchannel Authentication.
     """
 
-    authorization_details: Optional[list[AuthorizationDetails]] = None
+    authorization_details: list[AuthorizationDetails] | None = None
 
 
 class AccessTokenForConnectionOptions(BaseModel):
@@ -310,14 +310,14 @@ class AccessTokenForConnectionOptions(BaseModel):
     """
 
     connection: str
-    login_hint: Optional[str] = None
+    login_hint: str | None = None
 
 
 class StartLinkUserOptions(BaseModel):
     connection: str
-    connection_scope: Optional[str] = None
-    authorization_params: Optional[dict[str, Any]] = None
-    app_state: Optional[Any] = None
+    connection_scope: str | None = None
+    authorization_params: dict[str, Any] | None = None
+    app_state: Any | None = None
 
 
 # =============================================================================
@@ -342,8 +342,8 @@ class DomainResolverContext(BaseModel):
             return DOMAIN_MAP.get(host, DEFAULT_DOMAIN)
     """
 
-    request_url: Optional[str] = None
-    request_headers: Optional[dict[str, str]] = None
+    request_url: str | None = None
+    request_headers: dict[str, str] | None = None
 
 
 # =============================================================================
@@ -368,12 +368,12 @@ class CustomTokenExchangeOptions(BaseModel):
 
     subject_token: str
     subject_token_type: str
-    audience: Optional[str] = None
-    scope: Optional[str] = None
-    actor_token: Optional[str] = None
-    actor_token_type: Optional[str] = None
-    organization: Optional[str] = None
-    authorization_params: Optional[dict[str, Any]] = None
+    audience: str | None = None
+    scope: str | None = None
+    actor_token: str | None = None
+    actor_token_type: str | None = None
+    organization: str | None = None
+    authorization_params: dict[str, Any] | None = None
 
 
 class TokenExchangeResponse(BaseModel):
@@ -394,11 +394,11 @@ class TokenExchangeResponse(BaseModel):
     access_token: str
     token_type: str = "Bearer"
     expires_in: int
-    scope: Optional[str] = None
-    issued_token_type: Optional[str] = None
-    id_token: Optional[str] = None
-    refresh_token: Optional[str] = None
-    act: Optional[dict[str, Any]] = None
+    scope: str | None = None
+    issued_token_type: str | None = None
+    id_token: str | None = None
+    refresh_token: str | None = None
+    act: dict[str, Any] | None = None
 
 
 class LoginWithCustomTokenExchangeOptions(BaseModel):
@@ -410,12 +410,12 @@ class LoginWithCustomTokenExchangeOptions(BaseModel):
 
     subject_token: str
     subject_token_type: str
-    audience: Optional[str] = None
-    scope: Optional[str] = None
-    actor_token: Optional[str] = None
-    actor_token_type: Optional[str] = None
-    organization: Optional[str] = None
-    authorization_params: Optional[dict[str, Any]] = None
+    audience: str | None = None
+    scope: str | None = None
+    actor_token: str | None = None
+    actor_token_type: str | None = None
+    organization: str | None = None
+    authorization_params: dict[str, Any] | None = None
 
 
 class LoginWithCustomTokenExchangeResult(BaseModel):
@@ -426,7 +426,7 @@ class LoginWithCustomTokenExchangeResult(BaseModel):
     """
 
     state_data: dict[str, Any]
-    authorization_details: Optional[list[AuthorizationDetails]] = None
+    authorization_details: list[AuthorizationDetails] | None = None
 
 
 class SessionTransferTokenResult(BaseModel):
@@ -444,8 +444,8 @@ class SessionTransferTokenResult(BaseModel):
     session_transfer_token: str
     issued_token_type: str
     expires_in: int
-    token_type: Optional[str] = None
-    scope: Optional[str] = None
+    token_type: str | None = None
+    scope: str | None = None
 
 
 # =============================================================================
@@ -460,7 +460,7 @@ class ConnectedAccountBase(BaseModel):
     access_type: str
     scopes: list[str]
     created_at: str
-    expires_at: Optional[str] = None
+    expires_at: str | None = None
 
 
 # ENTITIES (What exists)
@@ -470,13 +470,13 @@ class ConnectedAccount(ConnectedAccountBase):
     access_type: str
     scopes: list[str]
     created_at: str
-    expires_at: Optional[str] = None
+    expires_at: str | None = None
 
 
 class ConnectedAccountConnection(BaseModel):
     name: str
     strategy: str
-    scopes: Optional[list[str]] = None
+    scopes: list[str] | None = None
 
 
 # Connect Operations (How to connect)
@@ -484,20 +484,20 @@ class ConnectedAccountConnection(BaseModel):
 
 class ConnectAccountOptions(BaseModel):
     connection: str
-    redirect_uri: Optional[str] = None
-    scopes: Optional[list[str]] = None
-    app_state: Optional[Any] = None
-    authorization_params: Optional[dict[str, Any]] = None
+    redirect_uri: str | None = None
+    scopes: list[str] | None = None
+    app_state: Any | None = None
+    authorization_params: dict[str, Any] | None = None
 
 
 class ConnectAccountRequest(BaseModel):
     connection: str
-    scopes: Optional[list[str]] = None
-    redirect_uri: Optional[str] = None
-    state: Optional[str] = None
-    code_challenge: Optional[str] = None
-    code_challenge_method: Optional[str] = "S256"
-    authorization_params: Optional[dict[str, Any]] = None
+    scopes: list[str] | None = None
+    redirect_uri: str | None = None
+    state: str | None = None
+    code_challenge: str | None = None
+    code_challenge_method: str | None = "S256"
+    authorization_params: dict[str, Any] | None = None
 
 
 class ConnectParams(BaseModel):
@@ -515,22 +515,22 @@ class CompleteConnectAccountRequest(BaseModel):
     auth_session: str
     connect_code: str
     redirect_uri: str
-    code_verifier: Optional[str] = None
+    code_verifier: str | None = None
 
 
 class CompleteConnectAccountResponse(ConnectedAccountBase):
-    app_state: Optional[Any] = None
+    app_state: Any | None = None
 
 
 # Manage operations
 class ListConnectedAccountsResponse(BaseModel):
     accounts: list[ConnectedAccount]
-    next: Optional[str] = None
+    next: str | None = None
 
 
 class ListConnectedAccountConnectionsResponse(BaseModel):
     connections: list[ConnectedAccountConnection]
-    next: Optional[str] = None
+    next: str | None = None
 
 
 # =============================================================================
@@ -547,12 +547,12 @@ class AuthenticatorResponse(BaseModel):
     # webauthn second factor) does not fail closed when Auth0 adds it.
     authenticator_type: str
     active: bool
-    name: Optional[str] = None
-    oob_channel: Optional[OobChannel] = None
-    type: Optional[str] = None
-    phone_number: Optional[str] = None
-    created_at: Optional[str] = None
-    last_auth: Optional[str] = None
+    name: str | None = None
+    oob_channel: OobChannel | None = None
+    type: str | None = None
+    phone_number: str | None = None
+    created_at: str | None = None
+    last_auth: str | None = None
 
 
 # Enrollment Options
@@ -570,7 +570,7 @@ class EnrollOobOptions(BaseModel):
 
     authenticator_types: list[str]
     oob_channels: list[OobChannel]
-    phone_number: Optional[str] = None
+    phone_number: str | None = None
     mfa_token: str
 
 
@@ -579,11 +579,11 @@ class EnrollEmailOptions(BaseModel):
 
     authenticator_types: list[str]
     oob_channels: list[OobChannel]
-    email: Optional[str] = None
+    email: str | None = None
     mfa_token: str
 
 
-EnrollAuthenticatorOptions = Union[EnrollOtpOptions, EnrollOobOptions, EnrollEmailOptions]
+EnrollAuthenticatorOptions = EnrollOtpOptions | EnrollOobOptions | EnrollEmailOptions
 
 
 # Enrollment Responses
@@ -595,8 +595,8 @@ class OtpEnrollmentResponse(BaseModel):
     authenticator_type: Literal["otp"]
     secret: str
     barcode_uri: str
-    recovery_codes: Optional[list[str]] = None
-    id: Optional[str] = None
+    recovery_codes: list[str] | None = None
+    id: str | None = None
 
 
 class OobEnrollmentResponse(BaseModel):
@@ -604,14 +604,14 @@ class OobEnrollmentResponse(BaseModel):
 
     authenticator_type: Literal["oob"]
     oob_channel: OobChannel
-    oob_code: Optional[str] = None
-    barcode_uri: Optional[str] = None
-    binding_method: Optional[str] = None
-    recovery_codes: Optional[list[str]] = None
-    id: Optional[str] = None
+    oob_code: str | None = None
+    barcode_uri: str | None = None
+    binding_method: str | None = None
+    recovery_codes: list[str] | None = None
+    id: str | None = None
 
 
-EnrollmentResponse = Union[OtpEnrollmentResponse, OobEnrollmentResponse]
+EnrollmentResponse = OtpEnrollmentResponse | OobEnrollmentResponse
 
 
 # Challenge Types
@@ -621,7 +621,7 @@ class ChallengeOptions(BaseModel):
     """Options for initiating an MFA challenge."""
 
     challenge_type: ChallengeType
-    authenticator_id: Optional[str] = None
+    authenticator_id: str | None = None
     mfa_token: str
 
 
@@ -632,9 +632,9 @@ class ChallengeResponse(BaseModel):
     # Server-controlled value; kept as str so a new challenge type does not fail
     # closed when Auth0 adds it.
     challenge_type: str
-    oob_code: Optional[str] = None
-    binding_method: Optional[str] = None
-    expires_in: Optional[int] = None
+    oob_code: str | None = None
+    binding_method: str | None = None
+    expires_in: int | None = None
 
 
 # List Options
@@ -671,7 +671,7 @@ class VerifyRecoveryCodeOptions(BaseModel):
     recovery_code: str
 
 
-VerifyMfaOptions = Union[VerifyOtpOptions, VerifyOobOptions, VerifyRecoveryCodeOptions]
+VerifyMfaOptions = VerifyOtpOptions | VerifyOobOptions | VerifyRecoveryCodeOptions
 
 
 class MfaVerifyResponse(BaseModel):
@@ -681,11 +681,11 @@ class MfaVerifyResponse(BaseModel):
     access_token: str
     token_type: str = "Bearer"
     expires_in: int
-    id_token: Optional[str] = None
-    refresh_token: Optional[str] = None
-    scope: Optional[str] = None
-    audience: Optional[str] = None
-    recovery_code: Optional[str] = None
+    id_token: str | None = None
+    refresh_token: str | None = None
+    scope: str | None = None
+    audience: str | None = None
+    recovery_code: str | None = None
 
 
 # MFA Requirements
@@ -700,8 +700,8 @@ class MfaRequirement(BaseModel):
 class MfaRequirements(BaseModel):
     """MFA requirements from an mfa_required error response."""
 
-    enroll: Optional[list[MfaRequirement]] = None
-    challenge: Optional[list[MfaRequirement]] = None
+    enroll: list[MfaRequirement] | None = None
+    challenge: list[MfaRequirement] | None = None
 
 
 # MFA Token Context (for encrypted storage)
@@ -713,7 +713,7 @@ class MfaTokenContext(BaseModel):
     mfa_token: str
     audience: str
     scope: str
-    mfa_requirements: Optional[MfaRequirements] = None
+    mfa_requirements: MfaRequirements | None = None
     created_at: int
 
 
@@ -747,7 +747,7 @@ class PasskeyUserInfo(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     id: str
     name: str
-    display_name: Optional[str] = Field(None, alias="displayName")
+    display_name: str | None = Field(None, alias="displayName")
 
 
 class PasskeyPubKeyCredParam(BaseModel):
@@ -761,8 +761,8 @@ class PasskeyAuthenticatorSelection(BaseModel):
     """Authenticator requirements for a WebAuthn registration."""
 
     model_config = ConfigDict(populate_by_name=True)
-    resident_key: Optional[str] = Field(None, alias="residentKey")
-    user_verification: Optional[str] = Field(None, alias="userVerification")
+    resident_key: str | None = Field(None, alias="residentKey")
+    user_verification: str | None = Field(None, alias="userVerification")
 
 
 class PasskeyPublicKeyOptions(BaseModel):
@@ -770,33 +770,33 @@ class PasskeyPublicKeyOptions(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, extra="allow")
     challenge: str
-    rp: Optional[PasskeyRpInfo] = None
-    rp_id: Optional[str] = Field(None, alias="rpId")
-    user: Optional[PasskeyUserInfo] = None
-    pub_key_cred_params: Optional[list[PasskeyPubKeyCredParam]] = Field(
+    rp: PasskeyRpInfo | None = None
+    rp_id: str | None = Field(None, alias="rpId")
+    user: PasskeyUserInfo | None = None
+    pub_key_cred_params: list[PasskeyPubKeyCredParam] | None = Field(
         None, alias="pubKeyCredParams"
     )
-    authenticator_selection: Optional[PasskeyAuthenticatorSelection] = Field(
+    authenticator_selection: PasskeyAuthenticatorSelection | None = Field(
         None, alias="authenticatorSelection"
     )
-    timeout: Optional[int] = None
-    user_verification: Optional[str] = Field(None, alias="userVerification")
+    timeout: int | None = None
+    user_verification: str | None = Field(None, alias="userVerification")
 
 
 class EnrollAuthenticationMethodRequest(BaseModel):
     type: EnrollmentType
-    email: Optional[str] = None
-    phone_number: Optional[str] = None
-    preferred_authentication_method: Optional[PreferredAuthMethod] = None
-    identity_user_id: Optional[str] = None  # OAS: IdentityAuthenticationMethodBase.identity_user_id
-    connection: Optional[str] = None
+    email: str | None = None
+    phone_number: str | None = None
+    preferred_authentication_method: PreferredAuthMethod | None = None
+    identity_user_id: str | None = None  # OAS: IdentityAuthenticationMethodBase.identity_user_id
+    connection: str | None = None
 
 
 class EnrollmentChallengeResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
     authentication_method_id: str
     auth_session: str
-    authn_params_public_key: Optional[PasskeyPublicKeyOptions] = None
+    authn_params_public_key: PasskeyPublicKeyOptions | None = None
 
 
 class PasskeyAuthResponse(BaseModel):
@@ -806,17 +806,17 @@ class PasskeyAuthResponse(BaseModel):
     id: str
     raw_id: str = Field(alias="rawId")
     type: str
-    authenticator_attachment: Optional[str] = Field(None, alias="authenticatorAttachment")
+    authenticator_attachment: str | None = Field(None, alias="authenticatorAttachment")
     response: dict[str, str]
-    client_extension_results: Optional[dict[str, Any]] = Field(None, alias="clientExtensionResults")
+    client_extension_results: dict[str, Any] | None = Field(None, alias="clientExtensionResults")
 
 
 class VerifyAuthenticationMethodRequest(BaseModel):
     auth_session: str
-    authn_response: Optional[PasskeyAuthResponse] = None
-    otp_code: Optional[str] = None
-    recovery_code: Optional[str] = None
-    password: Optional[str] = None
+    authn_response: PasskeyAuthResponse | None = None
+    otp_code: str | None = None
+    recovery_code: str | None = None
+    password: str | None = None
 
 
 class AuthenticationMethod(BaseModel):
@@ -825,28 +825,28 @@ class AuthenticationMethod(BaseModel):
     id: str
     type: str
     created_at: str
-    confirmed: Optional[bool] = None
-    usage: Optional[list[str]] = None
-    identity_user_id: Optional[str] = None
-    credential_device_type: Optional[str] = None
-    credential_backed_up: Optional[bool] = None
-    key_id: Optional[str] = None
-    public_key: Optional[str] = None
-    transports: Optional[list[str]] = None
-    user_agent: Optional[str] = None
-    user_handle: Optional[str] = None
-    aaguid: Optional[str] = None
-    relying_party_id: Optional[str] = None
-    phone_number: Optional[str] = None
-    preferred_authentication_method: Optional[str] = None
-    email: Optional[str] = None
-    name: Optional[str] = None
-    last_password_reset: Optional[str] = None
+    confirmed: bool | None = None
+    usage: list[str] | None = None
+    identity_user_id: str | None = None
+    credential_device_type: str | None = None
+    credential_backed_up: bool | None = None
+    key_id: str | None = None
+    public_key: str | None = None
+    transports: list[str] | None = None
+    user_agent: str | None = None
+    user_handle: str | None = None
+    aaguid: str | None = None
+    relying_party_id: str | None = None
+    phone_number: str | None = None
+    preferred_authentication_method: str | None = None
+    email: str | None = None
+    name: str | None = None
+    last_password_reset: str | None = None
 
 
 class UpdateAuthenticationMethodRequest(BaseModel):
-    name: Optional[str] = None
-    preferred_authentication_method: Optional[str] = None
+    name: str | None = None
+    preferred_authentication_method: str | None = None
 
 
 class ListAuthenticationMethodsResponse(BaseModel):
@@ -856,7 +856,7 @@ class ListAuthenticationMethodsResponse(BaseModel):
 class Factor(BaseModel):
     model_config = ConfigDict(extra="allow")
     type: str
-    usage: Optional[list[str]] = None
+    usage: list[str] | None = None
 
 
 class GetFactorsResponse(BaseModel):
@@ -867,14 +867,14 @@ class PasskeyUserProfile(BaseModel):
     """User profile attributes sent with a passkey signup challenge."""
 
     model_config = ConfigDict(extra="allow")
-    email: Optional[str] = None
-    name: Optional[str] = None
-    username: Optional[str] = None
-    phone_number: Optional[str] = None
-    given_name: Optional[str] = None
-    family_name: Optional[str] = None
-    nickname: Optional[str] = None
-    picture: Optional[str] = None
+    email: str | None = None
+    name: str | None = None
+    username: str | None = None
+    phone_number: str | None = None
+    given_name: str | None = None
+    family_name: str | None = None
+    nickname: str | None = None
+    picture: str | None = None
 
 
 class _PasskeyChallengeResponseBase(BaseModel):
@@ -886,7 +886,7 @@ class _PasskeyChallengeResponseBase(BaseModel):
 class PasskeySignupChallengeResponse(_PasskeyChallengeResponseBase):
     """Signup challenge, with verification_required set when the user must enter codes first. auth_session is hidden from repr and str."""
 
-    verification_required: Optional[list[str]] = None
+    verification_required: list[str] | None = None
 
 
 class PasskeyLoginChallengeResponse(_PasskeyChallengeResponseBase):
@@ -901,9 +901,9 @@ class PasskeyTokenResponse(BaseModel):
     token_type: str = "Bearer"
     expires_in: int
     expires_at: int
-    scope: Optional[str] = None
-    id_token: Optional[str] = None
-    refresh_token: Optional[str] = None
+    scope: str | None = None
+    id_token: str | None = None
+    refresh_token: str | None = None
 
 
 # =============================================================================
@@ -916,20 +916,20 @@ class AnonymousSession(BaseModel):
 
     access_token: str
     expires_at: int
-    session_expires_at: Optional[int] = None
-    metadata: Optional[dict[str, Any]] = None
-    sub: Optional[str] = None
-    scope: Optional[str] = None
+    session_expires_at: int | None = None
+    metadata: dict[str, Any] | None = None
+    sub: str | None = None
+    scope: str | None = None
 
 
 class AnonymousSessionData(BaseModel):
     """Identity and metadata fields returned by AnonymousClient.get_session(), with no session_token."""
 
-    sub: Optional[str] = None
-    metadata: Optional[dict[str, Any]] = None
+    sub: str | None = None
+    metadata: dict[str, Any] | None = None
     created_at: int
-    session_expires_at: Optional[int] = None
-    domain: Optional[str] = None
+    session_expires_at: int | None = None
+    domain: str | None = None
 
 
 class AnonymousTokenResponse(BaseModel):
@@ -938,9 +938,9 @@ class AnonymousTokenResponse(BaseModel):
     access_token: str
     token_type: str = "Bearer"
     expires_in: int
-    session_expires_in: Optional[int] = None
-    session_token: Optional[str] = None
-    scope: Optional[str] = None
+    session_expires_in: int | None = None
+    session_token: str | None = None
+    scope: str | None = None
 
 
 class AnonymousCreateTokenResponse(AnonymousTokenResponse):
@@ -954,8 +954,8 @@ class AnonymousTransferTokenResponse(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
     anon_transfer_token: str
-    token_type: Optional[str] = None
-    expires_in: Optional[int] = None
+    token_type: str | None = None
+    expires_in: int | None = None
 
 
 class AnonymousTokenSetEntry(BaseModel):
@@ -965,9 +965,9 @@ class AnonymousTokenSetEntry(BaseModel):
 
     access_token: str
     expires_at: int
-    audience: Optional[str] = None
-    scope: Optional[str] = None
-    granted_scope: Optional[str] = None
+    audience: str | None = None
+    scope: str | None = None
+    granted_scope: str | None = None
 
 
 class AnonymousSessionContext(BaseModel):
@@ -977,11 +977,11 @@ class AnonymousSessionContext(BaseModel):
 
     session_token: str
     token_sets: list[AnonymousTokenSetEntry] = Field(default_factory=list)
-    session_expires_at: Optional[int] = None
-    metadata: Optional[dict[str, Any]] = None
+    session_expires_at: int | None = None
+    metadata: dict[str, Any] | None = None
     created_at: int
-    domain: Optional[str] = None
-    sub: Optional[str] = None
+    domain: str | None = None
+    sub: str | None = None
 
 
 # =============================================================================
@@ -1039,14 +1039,14 @@ class _StartPasswordlessBase(BaseModel):
 
     # BCP 47 tag (e.g. "fr", "en-US"). Forwarded as x-request-language to
     # localise the email/SMS template.
-    language: Optional[str] = None
-    auth_params: Optional[dict[str, Any]] = None
-    captcha: Optional[str] = None
-    client_ip: Optional[str] = None
+    language: str | None = None
+    auth_params: dict[str, Any] | None = None
+    captcha: str | None = None
+    client_ip: str | None = None
 
     @field_validator("language")
     @classmethod
-    def _validate_language(cls, value: Optional[str]) -> Optional[str]:
+    def _validate_language(cls, value: str | None) -> str | None:
         if value is None:
             return None
         if not re.match(_BCP47_LANGUAGE_RE, value):
@@ -1078,7 +1078,7 @@ class StartPasswordlessSmsOptions(_StartPasswordlessBase):
         return value
 
 
-StartPasswordlessOptions = Union[StartPasswordlessEmailOptions, StartPasswordlessSmsOptions]
+StartPasswordlessOptions = StartPasswordlessEmailOptions | StartPasswordlessSmsOptions
 
 
 class VerifyPasswordlessOtpOptions(BaseModel):
@@ -1093,15 +1093,15 @@ class VerifyPasswordlessOtpOptions(BaseModel):
 
     connection: PasswordlessConnection
     verification_code: str
-    email: Optional[str] = None
-    phone_number: Optional[str] = None
-    scope: Optional[str] = None
-    audience: Optional[str] = None
-    client_ip: Optional[str] = None
+    email: str | None = None
+    phone_number: str | None = None
+    scope: str | None = None
+    audience: str | None = None
+    client_ip: str | None = None
 
     @field_validator("phone_number")
     @classmethod
-    def _validate_phone_number(cls, value: Optional[str]) -> Optional[str]:
+    def _validate_phone_number(cls, value: str | None) -> str | None:
         if value is None:
             return None
         if not _E164_RE.match(value):
@@ -1131,7 +1131,7 @@ class VerifyPasswordlessOtpOptions(BaseModel):
 class PasswordlessStartResult(BaseModel):
     """Success payload from POST /passwordless/start."""
 
-    id: Optional[str] = Field(default=None, alias="_id")
+    id: str | None = Field(default=None, alias="_id")
 
     class Config:
         extra = "allow"

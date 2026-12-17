@@ -147,7 +147,6 @@ import base64
 import hashlib
 import hmac
 import json
-from typing import Optional
 
 _SESSION_SECRET = b"YOUR_SESSION_SECRET"
 
@@ -156,7 +155,7 @@ def sign_session(claims: dict) -> str:
     sig = hmac.new(_SESSION_SECRET, body.encode(), hashlib.sha256).hexdigest()
     return f"{body}.{sig}"
 
-def read_session(cookie: Optional[str]) -> Optional[dict]:
+def read_session(cookie: str | None) -> dict | None:
     if not cookie or "." not in cookie:
         return None
     body, _, sig = cookie.partition(".")
