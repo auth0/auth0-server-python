@@ -100,7 +100,7 @@ Let’s walk through a `RedisStateStore` that inherits from `StateStore`:
 ```python
 import json
 import aioredis
-from typing import Any, Dict, Optional
+from typing import Any
 from auth0_server_python.store import StateStore
 
 class RedisStateStore(StateStore):
@@ -117,8 +117,8 @@ class RedisStateStore(StateStore):
     async def set(
         self, 
         identifier: str, 
-        state: Dict[str, Any],  
-        options: Optional[Dict[str, Any]] = None
+        state: dict[str, Any],  
+        options: dict[str, Any] | None = None
     ) -> None:
         if not options or "response" not in options:
             raise ValueError("Response object is required for setting a cookie in RedisStateStore.")
@@ -150,8 +150,8 @@ class RedisStateStore(StateStore):
     async def get(
         self, 
         identifier: str, 
-        options: Optional[Dict[str, Any]] = None
-    ) -> Optional[Dict[str, Any]]:
+        options: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
         if not options or "request" not in options:
             raise ValueError("Request object is required to read cookies in RedisStateStore.")
 
@@ -171,7 +171,7 @@ class RedisStateStore(StateStore):
     async def delete(
         self, 
         identifier: str, 
-        options: Optional[Dict[str, Any]] = None
+        options: dict[str, Any] | None = None
     ) -> None:
         if not options or "response" not in options:
             raise ValueError("Response object is required to clear cookies in RedisStateStore.")
@@ -189,8 +189,8 @@ class RedisStateStore(StateStore):
 
     async def delete_by_logout_token(
         self, 
-        claims: Dict[str, Any], 
-        options: Optional[Dict[str, Any]] = None
+        claims: dict[str, Any], 
+        options: dict[str, Any] | None = None
     ) -> None:
         """
         For backchannel logout, look up and remove sessions that match `sid` or `sub`.
@@ -240,7 +240,7 @@ If you prefer a **SQL database** for session data, here’s a `PostgresStateStor
 ```python
 import json
 import asyncpg
-from typing import Any, Dict, Optional
+from typing import Any
 from auth0_server_python.store import StateStore
 
 class PostgresStateStore(StateStore):
@@ -263,8 +263,8 @@ class PostgresStateStore(StateStore):
     async def set(
         self, 
         identifier: str, 
-        state: Dict[str, Any], 
-        options: Optional[Dict[str, Any]] = None
+        state: dict[str, Any], 
+        options: dict[str, Any] | None = None
     ) -> None:
         if not options or "response" not in options:
             raise ValueError("Response object is required for setting a cookie in PostgresStateStore.")
@@ -302,8 +302,8 @@ class PostgresStateStore(StateStore):
     async def get(
         self, 
         identifier: str, 
-        options: Optional[Dict[str, Any]] = None
-    ) -> Optional[Dict[str, Any]]:
+        options: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
         if not options or "request" not in options:
             raise ValueError("Request object is required to read cookies in PostgresStateStore.")
 
@@ -325,7 +325,7 @@ class PostgresStateStore(StateStore):
     async def delete(
         self, 
         identifier: str, 
-        options: Optional[Dict[str, Any]] = None
+        options: dict[str, Any] | None = None
     ) -> None:
         if not options or "response" not in options:
             raise ValueError("Response object is required to clear cookies in PostgresStateStore.")
@@ -342,8 +342,8 @@ class PostgresStateStore(StateStore):
 
     async def delete_by_logout_token(
         self, 
-        claims: Dict[str, Any], 
-        options: Optional[Dict[str, Any]] = None
+        claims: dict[str, Any], 
+        options: dict[str, Any] | None = None
     ) -> None:
         """
         Backchannel logout: find sessions that match sub/sid and remove them.

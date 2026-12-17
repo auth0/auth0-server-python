@@ -41,10 +41,10 @@ class TestTelemetry:
 
     def test_custom_env_override(self):
         telemetry = Telemetry(
-            name="test-sdk", version="1.0.0", env={"python": "3.9.0", "framework": "fastapi"}
+            name="test-sdk", version="1.0.0", env={"python": "3.10.0", "framework": "fastapi"}
         )
         decoded = json.loads(base64.b64decode(telemetry.headers["Auth0-Client"]))
-        assert decoded["env"] == {"python": "3.9.0", "framework": "fastapi"}
+        assert decoded["env"] == {"python": "3.10.0", "framework": "fastapi"}
 
     def test_default_factory(self):
         telemetry = Telemetry.default()

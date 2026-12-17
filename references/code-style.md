@@ -11,7 +11,9 @@ bugbear, comprehensions, pyupgrade, **bandit (security)**, and no-import-outside
 `line-length = 100`. `raise ... from` is optional. `assert` and hardcoded-password-string warnings are
 off (for tests and for kwargs like `client_secret=`).
 
-`target-version = "py39"` - pyupgrade will not rewrite to 3.10+ syntax, and must not.
+`target-version = "py310"` - pyupgrade (`UP007` / `UP045`) flags `Optional[X]` / `Union[X, Y]`, and
+`UP035` flags `Callable` imported from `typing`. `ruff check --fix` rewrites most of them. Write the 3.10
+form from the start.
 
 ## Naming
 
@@ -34,10 +36,10 @@ and challenge-then-exchange flows use `*_challenge` → `signin_with_*`.
 ```python
 async def passkey_login_challenge(
     self,
-    username: Optional[str] = None,
-    connection: Optional[str] = None,
-    organization: Optional[str] = None,
-    store_options: Optional[dict[str, Any]] = None,
+    username: str | None = None,
+    connection: str | None = None,
+    organization: str | None = None,
+    store_options: dict[str, Any] | None = None,
 ) -> PasskeyLoginChallengeResponse:
     """
     Step 1 of 2: Initiate a passkey login challenge (POST /passkey/challenge).
@@ -71,7 +73,7 @@ async def passkey_login_challenge(
 
 What makes it conform:
 
-- `async` + keyword-only-ish optional params, every one typed, `Optional[...]` (not `X | None` - py39 floor)
+- `async` + keyword-only-ish optional params, every one typed, `X | None` (not `Optional[X]` - py310 floor)
 - returns a **Pydantic model**, validated via `model_validate` - never a raw `dict`
 - `store_options` threaded through so MCD domain resolution works
 - Google-style docstring with `Args` / `Returns` / `Raises`
