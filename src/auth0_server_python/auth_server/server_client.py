@@ -2606,9 +2606,23 @@ class ServerClient(Generic[TStoreOptions]):
             "domain": session_domain
         })
 
+        # The session may have changed during the token exchange (another save, or a logout, on a
+        # store that keeps sessions on the server), so build the update from a fresh read, not the
+        # snapshot taken before it.
+        current_state_data = await self._state_store.get(self._state_identifier, store_options)
+
+        # The session is gone, so do not recreate it. The token is still returned.
+        if not current_state_data:
+            return token_endpoint_response["access_token"]
+
+        if hasattr(current_state_data, "dict") and callable(current_state_data.dict):
+            current_state_data_dict = current_state_data.dict()
+        else:
+            current_state_data_dict = current_state_data
+
         # Update state data with new token
         updated_state_data = State.update_state_data_for_connection_token_set(
-            options, state_data_dict, token_endpoint_response)
+            options, current_state_data_dict, token_endpoint_response)
 
         # Store updated state
         await self._state_store.set(self._state_identifier, updated_state_data, store_options)

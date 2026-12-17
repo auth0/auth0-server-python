@@ -1538,6 +1538,158 @@ async def test_get_access_token_for_connection_no_refresh():
 
 
 @pytest.mark.asyncio
+async def test_get_access_token_for_connection_saves_onto_the_session_read_after_the_exchange(mocker):
+    """The save is built from the session read after the token exchange, not the one read before it."""
+    now = int(time.time())
+    mock_state_store = AsyncMock()
+    mock_state_store.get.side_effect = [
+        {
+            "user": {"sub": "user123"},
+            "refresh_token": "RT0",
+            "token_sets": [],
+            "connection_token_sets": [],
+            "internal": {"sid": "123", "created_at": now},
+        },
+        # Another call saved a rotated refresh token and a token set while the exchange ran
+        {
+            "user": {"sub": "user123"},
+            "refresh_token": "RT1",
+            "token_sets": [
+                {"audience": "default", "access_token": "at1", "scope": "openid", "expires_at": now + 500}
+            ],
+            "connection_token_sets": [],
+            "internal": {"sid": "123", "created_at": now},
+        },
+    ]
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        transaction_store=AsyncMock(),
+        state_store=mock_state_store,
+        secret="some-secret"
+    )
+    exchange = mocker.patch.object(
+        client, "get_token_for_connection", new_callable=AsyncMock,
+        return_value={"access_token": "conn_token", "expires_at": now + 3600, "scope": "read:calendar"},
+    )
+    store_options = {"request": {}}
+
+    token = await client.get_access_token_for_connection(
+        {"connection": "google-oauth2"}, store_options=store_options)
+
+    assert token == "conn_token"
+    # The exchange used the refresh token that was current when it started
+    assert exchange.await_args.args[0]["refresh_token"] == "RT0"
+    mock_state_store.set.assert_awaited_once()
+    set_call = mock_state_store.set.await_args
+    identifier, saved_state = set_call.args[:2]
+    # The store options may be passed positionally or as `options=`: read them either way.
+    saved_options = set_call.kwargs.get("options", set_call.args[2] if len(set_call.args) > 2 else None)
+    assert identifier == "_a0_session"
+    assert saved_options == store_options
+    assert saved_state["refresh_token"] == "RT1"
+    assert saved_state["token_sets"] == [
+        {"audience": "default", "access_token": "at1", "scope": "openid", "expires_at": now + 500}
+    ]
+    assert len(saved_state["connection_token_sets"]) == 1
+    saved_connection_token_set = saved_state["connection_token_sets"][0]
+    assert saved_connection_token_set["connection"] == "google-oauth2"
+    assert saved_connection_token_set["access_token"] == "conn_token"
+    assert saved_connection_token_set["scope"] == "read:calendar"
+    assert mock_state_store.get.await_count == 2
+    # Both reads pass the store options: a real store needs the request in them.
+    for read in mock_state_store.get.await_args_list:
+        assert read.args == ("_a0_session", store_options)
+
+
+@pytest.mark.asyncio
+async def test_get_access_token_for_connection_saves_onto_a_model_session_read_after_the_exchange(mocker):
+    """A state store that returns StateData models is handled the same way on the second read."""
+    now = int(time.time())
+    mock_state_store = AsyncMock()
+    mock_state_store.get.side_effect = [
+        StateData(
+            user={"sub": "user123"},
+            refresh_token="RT0",
+            token_sets=[],
+            connection_token_sets=[],
+            internal={"sid": "123", "created_at": now},
+        ),
+        StateData(
+            user={"sub": "user123"},
+            refresh_token="RT1",
+            token_sets=[],
+            connection_token_sets=[],
+            internal={"sid": "123", "created_at": now},
+        ),
+    ]
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        transaction_store=AsyncMock(),
+        state_store=mock_state_store,
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client, "get_token_for_connection", new_callable=AsyncMock,
+        return_value={"access_token": "conn_token", "expires_at": now + 3600, "scope": "read:calendar"},
+    )
+
+    token = await client.get_access_token_for_connection({"connection": "google-oauth2"})
+
+    assert token == "conn_token"
+    mock_state_store.set.assert_awaited_once()
+    saved_state = mock_state_store.set.await_args.args[1]
+    assert saved_state["refresh_token"] == "RT1"
+    assert saved_state["connection_token_sets"][0]["access_token"] == "conn_token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gone", [None, "", {}])
+async def test_get_access_token_for_connection_does_not_save_when_session_is_gone(mocker, gone):
+    """A logout during the exchange must not be undone: no save, the token is still returned.
+
+    Stores differ in what "no session" is: None, an empty string (the auth0-fastapi stateless store
+    returns "" when it finds no cookies) or an empty dict.
+    """
+    now = int(time.time())
+    mock_state_store = AsyncMock()
+    mock_state_store.get.side_effect = [
+        {
+            "user": {"sub": "user123"},
+            "refresh_token": "RT0",
+            "token_sets": [],
+            "connection_token_sets": [],
+            "internal": {"sid": "123", "created_at": now},
+        },
+        gone,
+    ]
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        transaction_store=AsyncMock(),
+        state_store=mock_state_store,
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client, "get_token_for_connection", new_callable=AsyncMock,
+        return_value={"access_token": "conn_token", "expires_at": now + 3600, "scope": "read:calendar"},
+    )
+
+    token = await client.get_access_token_for_connection({"connection": "google-oauth2"})
+
+    assert token == "conn_token"
+    mock_state_store.set.assert_not_awaited()
+    assert mock_state_store.get.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_get_token_for_connection_uses_private_key_jwt_assertion(mocker):
     """The connection token request posts a client assertion when a signing key is set."""
     private_key = _generate_rsa_private_key_pem()
