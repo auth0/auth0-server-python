@@ -13,7 +13,7 @@ import jwt
 import pytest
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa, rsa
 from jwcrypto import jwk
 from pydantic import ValidationError
 
@@ -5628,6 +5628,80 @@ async def test_metadata_cache_size_limit():
     assert len(client._discovery_cache) == 2
     assert "domain1.auth0.com" not in client._discovery_cache
     assert "domain3.auth0.com" in client._discovery_cache
+
+
+# =============================================================================
+# JWKS Signature Verification Tests
+# =============================================================================
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _make_jwks_verify_client() -> ServerClient:
+    return ServerClient(
+        domain="auth0.local",
+        client_id="<client_id>",
+        client_secret="<client_secret>",
+        secret="test_secret_key_32_chars_long!!",
+        transaction_store=AsyncMock(),
+        state_store=AsyncMock(),
+    )
+
+
+def _rsa_signing_material(kid: str):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk_dict = jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
+    jwk_dict.update({"kid": kid, "alg": "RS256", "use": "sig"})
+    return key, jwk_dict
+
+
+def _ml_dsa_jwk(kid: str) -> dict:
+    public_key = mldsa.MLDSA65PrivateKey.generate().public_key()
+    raw = public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return {"kty": "AKP", "alg": "ML-DSA-65", "kid": kid, "pub": _b64url(raw)}
+
+
+def _jwt_claims() -> dict:
+    now = int(time.time())
+    return {"iss": "https://auth0.local/", "aud": "<client_id>", "sub": "user-1",
+            "iat": now, "exp": now + 300}
+
+
+def _ml_dsa_header_token(kid: str) -> str:
+    header = _b64url(json.dumps({"alg": "ML-DSA-65", "typ": "JWT", "kid": kid}).encode())
+    payload = _b64url(json.dumps(_jwt_claims()).encode())
+    return f"{header}.{payload}.{_b64url(b'0' * 3309)}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_keys_first", [True, False])
+async def test_verify_and_decode_jwt_rs256_ignores_other_key_types_in_jwks(other_keys_first):
+    """An RS256 token still verifies when the JWKS also holds keys of other types."""
+    client = _make_jwks_verify_client()
+    rsa_key, rsa_jwk = _rsa_signing_material("rsa-1")
+    token = jwt.encode(_jwt_claims(), rsa_key, algorithm="RS256", headers={"kid": "rsa-1"})
+    other_keys = [_ml_dsa_jwk("pq-1"), {"kty": "XYZ", "kid": "unknown-1"}]
+    keys = [*other_keys, rsa_jwk] if other_keys_first else [rsa_jwk, *other_keys]
+
+    claims = await client._verify_and_decode_jwt(token, {"keys": keys}, audience="<client_id>")
+
+    assert claims["sub"] == "user-1"
+
+
+@pytest.mark.asyncio
+async def test_verify_and_decode_jwt_ml_dsa_token_with_invalid_signature_rejected():
+    """An ML-DSA token with a bad signature is never accepted, whichever key types the JWKS holds."""
+    client = _make_jwks_verify_client()
+    _, rsa_jwk = _rsa_signing_material("rsa-1")
+
+    with pytest.raises((jwt.PyJWTError, ValueError)):
+        await client._verify_and_decode_jwt(
+            _ml_dsa_header_token("pq-1"),
+            {"keys": [rsa_jwk, _ml_dsa_jwk("pq-1")]},
+            audience="<client_id>",
+        )
 
 
 # =============================================================================
