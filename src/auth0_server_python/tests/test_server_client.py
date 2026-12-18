@@ -1,5 +1,5 @@
-import asyncio
 import base64
+import inspect
 import json
 import ssl
 import time
@@ -1535,6 +1535,202 @@ async def test_get_access_token_for_connection_no_refresh():
     with pytest.raises(AccessTokenForConnectionError) as exc:
         await client.get_access_token_for_connection({"connection": "my_connection"})
     assert "A refresh token was not found" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_get_access_token_for_connection_saves_onto_the_session_read_after_the_exchange(mocker):
+    """The save is built from the session read after the token exchange, not the one read before it."""
+    now = int(time.time())
+    mock_state_store = AsyncMock()
+    mock_state_store.get.side_effect = [
+        {
+            "user": {"sub": "user123"},
+            "refresh_token": "RT0",
+            "token_sets": [],
+            "connection_token_sets": [],
+            "internal": {"sid": "123", "created_at": now},
+        },
+        # Another call saved a rotated refresh token and a token set while the exchange ran
+        {
+            "user": {"sub": "user123"},
+            "refresh_token": "RT1",
+            "token_sets": [
+                {"audience": "default", "access_token": "at1", "scope": "openid", "expires_at": now + 500}
+            ],
+            "connection_token_sets": [],
+            "internal": {"sid": "123", "created_at": now},
+        },
+    ]
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        transaction_store=AsyncMock(),
+        state_store=mock_state_store,
+        secret="some-secret"
+    )
+    exchange = mocker.patch.object(
+        client, "get_token_for_connection", new_callable=AsyncMock,
+        return_value={"access_token": "conn_token", "expires_at": now + 3600, "scope": "read:calendar"},
+    )
+    store_options = {"request": {}}
+
+    token = await client.get_access_token_for_connection(
+        {"connection": "google-oauth2"}, store_options=store_options)
+
+    assert token == "conn_token"
+    # The exchange used the refresh token that was current when it started
+    assert exchange.await_args.args[0]["refresh_token"] == "RT0"
+    mock_state_store.set.assert_awaited_once()
+    set_call = mock_state_store.set.await_args
+    identifier, saved_state = set_call.args
+    assert identifier == "_a0_session"
+    # `options=`, not the third positional slot: that slot is `remove_if_expires` in the abstract store.
+    assert set_call.kwargs == {"options": store_options}
+    assert saved_state["refresh_token"] == "RT1"
+    assert saved_state["token_sets"] == [
+        {"audience": "default", "access_token": "at1", "scope": "openid", "expires_at": now + 500}
+    ]
+    assert len(saved_state["connection_token_sets"]) == 1
+    saved_connection_token_set = saved_state["connection_token_sets"][0]
+    assert saved_connection_token_set["connection"] == "google-oauth2"
+    assert saved_connection_token_set["access_token"] == "conn_token"
+    assert saved_connection_token_set["scope"] == "read:calendar"
+    assert mock_state_store.get.await_count == 2
+    # Both reads pass the store options: a real store needs the request in them.
+    for read in mock_state_store.get.await_args_list:
+        assert read.args == ("_a0_session", store_options)
+
+
+@pytest.mark.asyncio
+async def test_get_access_token_for_connection_saves_onto_a_model_session_read_after_the_exchange(mocker):
+    """A state store that returns StateData models is handled the same way on the second read."""
+    now = int(time.time())
+    mock_state_store = AsyncMock()
+    mock_state_store.get.side_effect = [
+        StateData(
+            user={"sub": "user123"},
+            refresh_token="RT0",
+            token_sets=[],
+            connection_token_sets=[],
+            internal={"sid": "123", "created_at": now},
+        ),
+        StateData(
+            user={"sub": "user123"},
+            refresh_token="RT1",
+            token_sets=[],
+            connection_token_sets=[],
+            internal={"sid": "123", "created_at": now},
+        ),
+    ]
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        transaction_store=AsyncMock(),
+        state_store=mock_state_store,
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client, "get_token_for_connection", new_callable=AsyncMock,
+        return_value={"access_token": "conn_token", "expires_at": now + 3600, "scope": "read:calendar"},
+    )
+
+    token = await client.get_access_token_for_connection({"connection": "google-oauth2"})
+
+    assert token == "conn_token"
+    mock_state_store.set.assert_awaited_once()
+    saved_state = mock_state_store.set.await_args.args[1]
+    assert saved_state["refresh_token"] == "RT1"
+    assert saved_state["connection_token_sets"][0]["access_token"] == "conn_token"
+
+
+@pytest.mark.asyncio
+async def test_get_access_token_for_connection_does_not_save_onto_a_session_of_another_login(mocker):
+    """A login that lands during the exchange must not receive the previous user's connection token.
+
+    The token is still returned to the caller; nothing is saved.
+    """
+    now = int(time.time())
+    mock_state_store = AsyncMock()
+    mock_state_store.get.side_effect = [
+        {
+            "user": {"sub": "user123"},
+            "refresh_token": "RT0",
+            "token_sets": [],
+            "connection_token_sets": [],
+            "internal": {"sid": "sid_of_first_user", "created_at": now},
+        },
+        # A new login replaced the session while the exchange ran
+        {
+            "user": {"sub": "user456"},
+            "refresh_token": "RT_other",
+            "token_sets": [],
+            "connection_token_sets": [],
+            "internal": {"sid": "sid_of_second_user", "created_at": now},
+        },
+    ]
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        transaction_store=AsyncMock(),
+        state_store=mock_state_store,
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client, "get_token_for_connection", new_callable=AsyncMock,
+        return_value={"access_token": "conn_token", "expires_at": now + 3600, "scope": "read:calendar"},
+    )
+
+    token = await client.get_access_token_for_connection({"connection": "google-oauth2"})
+
+    assert token == "conn_token"
+    mock_state_store.set.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gone", [None, "", {}])
+async def test_get_access_token_for_connection_does_not_save_when_session_is_gone(mocker, gone):
+    """A logout during the exchange must not be undone: no save, the token is still returned.
+
+    Stores differ in what "no session" is: None, an empty string (the auth0-fastapi stateless store
+    returns "" when it finds no cookies) or an empty dict.
+    """
+    now = int(time.time())
+    mock_state_store = AsyncMock()
+    mock_state_store.get.side_effect = [
+        {
+            "user": {"sub": "user123"},
+            "refresh_token": "RT0",
+            "token_sets": [],
+            "connection_token_sets": [],
+            "internal": {"sid": "123", "created_at": now},
+        },
+        gone,
+    ]
+
+    client = ServerClient(
+        domain="auth0.local",
+        client_id="client_id",
+        client_secret="client_secret",
+        transaction_store=AsyncMock(),
+        state_store=mock_state_store,
+        secret="some-secret"
+    )
+    mocker.patch.object(
+        client, "get_token_for_connection", new_callable=AsyncMock,
+        return_value={"access_token": "conn_token", "expires_at": now + 3600, "scope": "read:calendar"},
+    )
+
+    token = await client.get_access_token_for_connection({"connection": "google-oauth2"})
+
+    assert token == "conn_token"
+    mock_state_store.set.assert_not_awaited()
+    assert mock_state_store.get.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -12299,8 +12495,11 @@ def test_ec_allowed_methods_set():
 async def test_enterprise_connect_blocks_non_allowed_async_methods():
     client = _make_ec_client()
     for name, attr in vars(client).items():
-        if name.startswith("_") or not callable(attr) or not asyncio.iscoroutinefunction(attr):
+        if name.startswith("_") or not callable(attr):
             continue
+        if not inspect.iscoroutinefunction(getattr(type(client), name)):
+            continue
+        assert inspect.iscoroutinefunction(attr), name
         with pytest.raises(EnterpriseConnectError) as exc:
             await attr()
         assert exc.value.code == EnterpriseConnectErrorCode.NOT_SUPPORTED
@@ -12309,8 +12508,11 @@ async def test_enterprise_connect_blocks_non_allowed_async_methods():
 def test_enterprise_connect_blocks_non_allowed_sync_methods():
     client = _make_ec_client()
     for name, attr in vars(client).items():
-        if name.startswith("_") or not callable(attr) or asyncio.iscoroutinefunction(attr):
+        if name.startswith("_") or not callable(attr):
             continue
+        if inspect.iscoroutinefunction(getattr(type(client), name)):
+            continue
+        assert not inspect.iscoroutinefunction(attr), name
         with pytest.raises(EnterpriseConnectError) as exc:
             attr()
         assert exc.value.code == EnterpriseConnectErrorCode.NOT_SUPPORTED
