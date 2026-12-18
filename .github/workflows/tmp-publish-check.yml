@@ -1,0 +1,78 @@
+name: tmp publish check
+
+on:
+  push:
+    branches:
+      - test/ci-publish-check
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  publish-dry-run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - id: get_version
+        uses: ./.github/actions/get-version
+
+      - id: get_prerelease
+        uses: ./.github/actions/get-prerelease
+        with:
+          version: ${{ steps.get_version.outputs.version }}
+
+      - id: get_release_notes
+        uses: ./.github/actions/get-release-notes
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          version: ${{ steps.get_version.outputs.version }}
+          repo_owner: ${{ github.repository_owner }}
+          repo_name: ${{ github.event.repository.name }}
+
+      - name: Show release inputs (release-create not run)
+        run: |
+          echo "version=${VERSION}"
+          echo "prerelease=${PRERELEASE}"
+          echo "release notes length=${#NOTES}"
+        env:
+          VERSION: ${{ steps.get_version.outputs.version }}
+          PRERELEASE: ${{ steps.get_prerelease.outputs.prerelease }}
+          NOTES: ${{ steps.get_release_notes.outputs.release-notes }}
+
+      - name: Configure Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Configure dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "poetry==2.2.1"
+          poetry config virtualenvs.in-project true
+          poetry install --with dev
+          poetry self add "poetry-dynamic-versioning[plugin]"
+
+      - name: Build release
+        run: |
+          poetry build
+
+      - name: Verify build (PyPI upload not run)
+        run: |
+          set -euo pipefail
+          command -v poetry
+          poetry --version
+          poetry self show plugins
+          ls -l dist/
+          test -f "dist/auth0_server_python-${VERSION}-py3-none-any.whl"
+          test -f "dist/auth0_server_python-${VERSION}.tar.gz"
+          python -m venv "$RUNNER_TEMP/twine"
+          "$RUNNER_TEMP/twine/bin/pip" install twine
+          "$RUNNER_TEMP/twine/bin/twine" check --strict dist/*
+        env:
+          VERSION: ${{ steps.get_version.outputs.version }}
