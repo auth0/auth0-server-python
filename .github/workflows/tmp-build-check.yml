@@ -1,0 +1,48 @@
+name: tmp build check
+
+on:
+  push:
+    branches:
+      - test/ci-build-check
+
+permissions:
+  contents: read
+
+jobs:
+  old-pipx:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build artifact (old pipx steps)
+        run: |
+          pip install --user --upgrade pip
+          pip install --user pipx
+          pipx ensurepath
+          pipx install poetry==2.2.1
+          poetry config virtualenvs.in-project true
+          poetry install --with dev
+          poetry build
+
+  new-pip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build artifact (new pip steps)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "poetry==2.2.1"
+          poetry config virtualenvs.in-project true
+          poetry install --with dev
+          poetry build
+          tar -czvf auth0-server-python.tgz *
+          ls -l dist/ auth0-server-python.tgz
