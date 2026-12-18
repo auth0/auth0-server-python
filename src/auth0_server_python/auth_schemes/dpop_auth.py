@@ -2,7 +2,6 @@ import base64
 import hashlib
 import time
 import uuid
-from typing import Optional
 
 import httpx
 from jwcrypto import jwk
@@ -27,8 +26,8 @@ def _build_dpop_proof(
     method: str,
     url: str,
     *,
-    ath: Optional[str] = None,
-    nonce: Optional[str] = None,
+    ath: str | None = None,
+    nonce: str | None = None,
 ) -> str:
     """Sign a DPoP proof JWT (RFC 9449 §4.2). `ath` binds the proof to an
     access token and is omitted for token-endpoint proofs."""
@@ -50,7 +49,7 @@ def _build_dpop_proof(
 
 
 def make_dpop_proof_for_token_endpoint(
-    key: "jwk.JWK", method: str, url: str, nonce: Optional[str] = None
+    key: "jwk.JWK", method: str, url: str, nonce: str | None = None
 ) -> str:
     """
     Build a DPoP proof JWT for use at the token endpoint (RFC 9449 §4.2).
@@ -89,6 +88,6 @@ class DPoPAuth(httpx.Auth):
             )
             yield request
 
-    def _make_proof(self, method: str, url: str, nonce: Optional[str] = None) -> str:
+    def _make_proof(self, method: str, url: str, nonce: str | None = None) -> str:
         ath = _base64url(hashlib.sha256(self._token.encode("ascii")).digest())
         return _build_dpop_proof(self._key, self._public_jwk, method, url, ath=ath, nonce=nonce)

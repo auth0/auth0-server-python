@@ -3,7 +3,7 @@ Error classes for the SDK.
 These exceptions provide specific error types for different failure scenarios.
 """
 
-from typing import Any, Optional
+from typing import Any
 
 
 class Auth0Error(Exception):
@@ -59,7 +59,7 @@ class PollingApiError(ApiError):
     Contains details about the original error from Auth0 and the requested polling interval.
     """
 
-    def __init__(self, code: str, message: str, interval: Optional[int], cause=None):
+    def __init__(self, code: str, message: str, interval: int | None, cause=None):
         super().__init__(code, message, cause)
         self.interval = interval
 
@@ -72,11 +72,11 @@ class MyAccountApiError(Auth0Error):
 
     def __init__(
         self,
-        title: Optional[str],
-        type: Optional[str],
-        detail: Optional[str],
-        status: Optional[int],
-        validation_errors: Optional[list[dict[str, str]]] = None,
+        title: str | None,
+        type: str | None,
+        detail: str | None,
+        status: int | None,
+        validation_errors: list[dict[str, str]] | None = None,
     ):
         super().__init__(detail)
         self.title = title
@@ -253,7 +253,7 @@ class SessionExpiredError(Auth0Error):
 
     code = AccessTokenErrorCode.SESSION_EXPIRED
 
-    def __init__(self, message: Optional[str] = None, cause=None):
+    def __init__(self, message: str | None = None, cause=None):
         super().__init__(message or "The session has expired and the user must re-authenticate.")
         self.name = "SessionExpiredError"
         self.cause = cause
@@ -292,7 +292,7 @@ class CustomTokenExchangeErrorCode:
 class MfaApiError(Auth0Error):
     """Base class for MFA API errors."""
 
-    def __init__(self, code: str, message: str, cause: Optional[dict[str, Any]] = None):
+    def __init__(self, code: str, message: str, cause: dict[str, Any] | None = None):
         super().__init__(message)
         self.code = code
         self.cause = cause
@@ -301,28 +301,28 @@ class MfaApiError(Auth0Error):
 class MfaListAuthenticatorsError(MfaApiError):
     """Error thrown when listing authenticators fails."""
 
-    def __init__(self, message: str, cause: Optional[dict] = None):
+    def __init__(self, message: str, cause: dict | None = None):
         super().__init__("mfa_list_authenticators_error", message, cause)
 
 
 class MfaEnrollmentError(MfaApiError):
     """Error thrown when enrolling an authenticator fails."""
 
-    def __init__(self, message: str, cause: Optional[dict] = None):
+    def __init__(self, message: str, cause: dict | None = None):
         super().__init__("mfa_enrollment_error", message, cause)
 
 
 class MfaChallengeError(MfaApiError):
     """Error thrown when initiating an MFA challenge fails."""
 
-    def __init__(self, message: str, cause: Optional[dict] = None):
+    def __init__(self, message: str, cause: dict | None = None):
         super().__init__("mfa_challenge_error", message, cause)
 
 
 class MfaVerifyError(MfaApiError):
     """Error thrown when MFA verification fails."""
 
-    def __init__(self, message: str, cause: Optional[dict] = None):
+    def __init__(self, message: str, cause: dict | None = None):
         super().__init__("mfa_verify_error", message, cause)
 
 
@@ -336,7 +336,7 @@ class MfaRequiredError(AccessTokenError):
     """
 
     def __init__(
-        self, message: str, mfa_token: str, mfa_requirements=None, cause: Optional[Exception] = None
+        self, message: str, mfa_token: str, mfa_requirements=None, cause: Exception | None = None
     ):
         super().__init__("mfa_required", message, cause)
         self.mfa_token = mfa_token
@@ -367,7 +367,7 @@ class MfaTokenInvalidError(Auth0Error):
 class PasswordlessStartError(ApiError):
     """Error raised when POST /passwordless/start fails."""
 
-    def __init__(self, code: str, message: str, cause=None, retry_after: Optional[int] = None):
+    def __init__(self, code: str, message: str, cause=None, retry_after: int | None = None):
         super().__init__(code, message, cause)
         self.name = "PasswordlessStartError"
         self.retry_after = retry_after  # seconds
@@ -376,7 +376,7 @@ class PasswordlessStartError(ApiError):
 class PasswordlessVerifyError(ApiError):
     """Error raised when the passwordless OTP token exchange fails."""
 
-    def __init__(self, code: str, message: str, cause=None, retry_after: Optional[int] = None):
+    def __init__(self, code: str, message: str, cause=None, retry_after: int | None = None):
         super().__init__(code, message, cause)
         self.name = "PasswordlessVerifyError"
         self.retry_after = retry_after  # seconds
@@ -425,10 +425,10 @@ class PasskeyError(Auth0Error):
         code: str,
         message: str,
         cause=None,
-        auth_session: Optional[str] = None,
-        verification_required: Optional[list[str]] = None,
-        retry_after: Optional[int] = None,
-        status_code: Optional[int] = None,
+        auth_session: str | None = None,
+        verification_required: list[str] | None = None,
+        retry_after: int | None = None,
+        status_code: int | None = None,
     ):
         super().__init__(message)
         self.code = code
@@ -466,7 +466,7 @@ class AnonymousSessionError(Auth0Error):
         self,
         code: str,
         message: str,
-        cause: Optional[dict[str, Any]] = None
+        cause: dict[str, Any] | None = None
     ):
         super().__init__(message)
         self.code = code
@@ -476,14 +476,14 @@ class AnonymousSessionError(Auth0Error):
 class AnonymousSessionCreateError(AnonymousSessionError):
     """Error thrown when creating or re-minting an anonymous session fails."""
 
-    def __init__(self, message: str, code: str = "anonymous_create_error", cause: Optional[dict] = None):
+    def __init__(self, message: str, code: str = "anonymous_create_error", cause: dict | None = None):
         super().__init__(code, message, cause)
 
 
 class AnonymousSessionTokenError(AnonymousSessionError):
     """Error thrown when get_token() fails for reasons other than session expiry."""
 
-    def __init__(self, message: str, code: str = "anonymous_token_error", cause: Optional[dict] = None):
+    def __init__(self, message: str, code: str = "anonymous_token_error", cause: dict | None = None):
         super().__init__(code, message, cause)
 
 
