@@ -80,8 +80,8 @@ The `DomainResolverContext` object provides request information to your resolver
 
 | Property | Type | Description |
 |----------|------|-------------|
-| `request_url` | `Optional[str]` | Full request URL (e.g., "https://brand-1.yourapp.com/auth/login") |
-| `request_headers` | `Optional[dict[str, str]]` | Request headers dictionary |
+| `request_url` | `str \| None` | Full request URL (e.g., "https://brand-1.yourapp.com/auth/login") |
+| `request_headers` | `dict[str, str] \| None` | Request headers dictionary |
 
 **Common headers:**
 - `host`: Request hostname (e.g., "brand-1.yourapp.com")
