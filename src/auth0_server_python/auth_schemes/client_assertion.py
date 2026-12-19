@@ -1,6 +1,5 @@
 import secrets
 import time
-from typing import Union
 
 import jwt
 
@@ -13,7 +12,7 @@ CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 _ASSERTION_LIFETIME = 60
 
 
-def validate_client_assertion_key(private_key: Union[str, bytes], alg: str = "RS256") -> None:
+def validate_client_assertion_key(private_key: str | bytes, alg: str = "RS256") -> None:
     """
     Verify the signing key and algorithm can produce a client assertion.
 
@@ -33,7 +32,7 @@ def validate_client_assertion_key(private_key: Union[str, bytes], alg: str = "RS
 
 
 def build_client_assertion(
-    private_key: Union[str, bytes],
+    private_key: str | bytes,
     client_id: str,
     issuer: str,
     alg: str = "RS256",

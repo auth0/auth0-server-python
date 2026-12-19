@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "auth0-server-python"
-version = "1.0.0b20"
+version = "1.0.0b21"
 description = "Auth0 server-side Python SDK"
 readme = "README.md"
 authors = ["Auth0 <support@okta.com>"]
@@ -11,10 +11,10 @@ packages = [
 ]
 
 [tool.poetry.dependencies]
-python = ">=3.9"
-cryptography = ">=43.0.1" # pyjwt has a weak dependency on cryptography
-pyjwt = ">=2.8.0"
-authlib = "^1.2"
+python = ">=3.10"
+cryptography = ">=50.0.0" # pyjwt has a weak dependency on cryptography
+pyjwt = ">=2.15.0"
+authlib = "^1.9.1"
 httpx = "^0.28.1"
 pydantic = "^2.10.6"
 jwcrypto = "^1.6.3"

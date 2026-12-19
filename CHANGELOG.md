@@ -1,5 +1,18 @@
 # Change Log
 
+## [1.0.0b21](https://github.com/auth0/auth0-server-python/tree/1.0.0b21) (2026-12-18)
+[Full Changelog](https://github.com/auth0/auth0-server-python/compare/1.0.0b20...1.0.0b21)
+
+⚠️ **Breaking Changes**
+- fix!: drop Python 3.9 support. `python` is now `>=3.10`, so pip will not install this version on 3.9, and users on 3.9 should stay on the previous release or upgrade Python. `EnrollAuthenticatorOptions`, `EnrollmentResponse`, `VerifyMfaOptions` and `StartPasswordlessOptions` are now `types.UnionType` instead of `typing.Union`, which only affects code that inspects the alias itself, such as `typing.get_origin` [\#191](https://github.com/auth0/auth0-server-python/pull/191) ([rmad17](https://github.com/rmad17))
+
+**Changed**
+- chore: raise the minimum `jwcrypto` to 1.6.3, the first release with all security fixes since 1.5.7 [\#192](https://github.com/auth0/auth0-server-python/pull/192) ([frederikprijck](https://github.com/frederikprijck))
+
+**Security**
+- fix: bump `authlib` to `>=1.9.1` for upstream security fixes (GHSA-8m4g-j4wp-wgcg, GHSA-c73q-w75p-j82v), and raise the `cryptography` floor to `>=50.0.0` and the `pyjwt` floor to `>=2.15.0` [\#191](https://github.com/auth0/auth0-server-python/pull/191) ([rmad17](https://github.com/rmad17))
+- fix: re-read the session before saving a connection token in `get_access_token_for_connection()`, so a rotated refresh token is no longer overwritten by an older copy, a logout during the exchange is not undone, and the token is not saved onto a session of another login [\#194](https://github.com/auth0/auth0-server-python/pull/194) ([nandan-bhat](https://github.com/nandan-bhat))
+
 ## [1.0.0b20](https://github.com/auth0/auth0-server-python/tree/1.0.0b20) (2026-10-23)
 [Full Changelog](https://github.com/auth0/auth0-server-python/compare/1.0.0b19...1.0.0b20)
 

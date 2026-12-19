@@ -4,7 +4,7 @@ Pure helper functions for anonymous session operations.
 
 import base64
 import json
-from typing import Any, Optional
+from typing import Any
 
 import httpx
 
@@ -27,7 +27,7 @@ TRANSFER_AUDIENCE = "urn:auth0:anon_transfer"
 _METADATA_MAX_BYTES = 1024
 
 
-def normalize_url(value: Optional[str]) -> Optional[str]:
+def normalize_url(value: str | None) -> str | None:
     """Normalize a domain-like value for comparison.
 
     Args:
@@ -49,7 +49,7 @@ def normalize_url(value: Optional[str]) -> Optional[str]:
     return value.rstrip("/")
 
 
-def decode_anonymous_sub(access_token: str) -> Optional[str]:
+def decode_anonymous_sub(access_token: str) -> str | None:
     """Extract the sub claim from a JWT access token without verifying the signature.
 
     Args:
@@ -75,9 +75,9 @@ def decode_anonymous_sub(access_token: str) -> Optional[str]:
 
 def find_token_set(
     token_sets: list,
-    audience: Optional[str],
-    scope: Optional[str],
-) -> Optional[AnonymousTokenSetEntry]:
+    audience: str | None,
+    scope: str | None,
+) -> AnonymousTokenSetEntry | None:
     """Return the cached token set for an audience/scope pair, or None."""
     for ts in token_sets:
         if ts.audience == audience and ts.scope == scope:
@@ -145,7 +145,7 @@ def map_anonymous_error(
     return AnonymousSessionError(code or "anonymous_error", description, error_data)
 
 
-def validate_metadata(metadata: Optional[dict[str, Any]]) -> None:
+def validate_metadata(metadata: dict[str, Any] | None) -> None:
     """Validate metadata locally before it reaches the network.
 
     Args:
