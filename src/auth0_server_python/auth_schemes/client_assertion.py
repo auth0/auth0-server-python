@@ -21,8 +21,14 @@ def validate_client_assertion_key(private_key: str | bytes, alg: str = "RS256") 
         alg: The signing algorithm (defaults to "RS256").
 
     Raises:
-        ConfigurationError: If the key is malformed or does not match the algorithm.
+        ConfigurationError: If the key is malformed, does not match the algorithm, or the algorithm is ML-DSA.
     """
+    # Rejected here so a signing library that gains ML-DSA does not enable it unannounced.
+    if alg.upper().startswith("ML-DSA"):
+        raise ConfigurationError(
+            f"client_assertion_signing_alg {alg} is not supported. ML-DSA client assertions are not available yet."
+        )
+
     try:
         jwt.encode({"probe": True}, private_key, algorithm=alg)
     except Exception as e:

@@ -9,9 +9,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlsplit
 
 import httpx
+import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import mldsa, rsa
 
 from auth0_server_python.auth_server.anonymous import (
     ANON_IDENTIFIER,
@@ -180,6 +181,54 @@ class TestAnonymousClientConstructor:
 
                 client_assertion_signing_key="not-a-valid-pem-key",
             )
+
+    def test_constructor_rejects_unknown_signing_algorithm(self):
+        with pytest.raises(ConfigurationError):
+            AnonymousClient(
+                domain=DOMAIN,
+                client_id=CLIENT_ID,
+                client_secret=None,
+                client_assertion_signing_key=_generate_rsa_private_key_pem(),
+                client_assertion_signing_alg="NOPE999",
+            )
+
+    @pytest.mark.parametrize(
+        ("alg", "key_class"),
+        [
+            ("ML-DSA-44", mldsa.MLDSA44PrivateKey),
+            ("ML-DSA-65", mldsa.MLDSA65PrivateKey),
+            ("ML-DSA-87", mldsa.MLDSA87PrivateKey),
+        ],
+    )
+    def test_constructor_rejects_ml_dsa_signing_algorithm(self, alg, key_class):
+        ml_dsa_pem = key_class.generate().private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("ascii")
+
+        with pytest.raises(ConfigurationError, match="ML-DSA client assertions"):
+            AnonymousClient(
+                domain=DOMAIN,
+                client_id=CLIENT_ID,
+                client_secret=None,
+                client_assertion_signing_key=ml_dsa_pem,
+                client_assertion_signing_alg=alg,
+            )
+
+    def test_constructor_rejects_ml_dsa_when_jwt_library_supports_it(self):
+        jwt.register_algorithm("ML-DSA-65", jwt.algorithms.RSAAlgorithm(jwt.algorithms.RSAAlgorithm.SHA256))
+        try:
+            with pytest.raises(ConfigurationError, match="ML-DSA client assertions"):
+                AnonymousClient(
+                    domain=DOMAIN,
+                    client_id=CLIENT_ID,
+                    client_secret=None,
+                    client_assertion_signing_key=_generate_rsa_private_key_pem(),
+                    client_assertion_signing_alg="ML-DSA-65",
+                )
+        finally:
+            jwt.unregister_algorithm("ML-DSA-65")
 
     @pytest.mark.asyncio
     async def test_public_client_sends_no_credentials(self):

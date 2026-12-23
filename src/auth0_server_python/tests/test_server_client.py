@@ -13,7 +13,7 @@ import jwt
 import pytest
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa, rsa
 from jwcrypto import jwk
 from pydantic import ValidationError
 
@@ -3329,6 +3329,48 @@ def test_unknown_signing_algorithm_raises_at_construction():
             client_assertion_signing_alg="NOPE999",
             secret="some-secret",
         )
+
+
+@pytest.mark.parametrize(
+    ("alg", "key_class"),
+    [
+        ("ML-DSA-44", mldsa.MLDSA44PrivateKey),
+        ("ML-DSA-65", mldsa.MLDSA65PrivateKey),
+        ("ML-DSA-87", mldsa.MLDSA87PrivateKey),
+    ],
+)
+def test_ml_dsa_signing_algorithm_raises_at_construction(alg, key_class):
+    """An ML-DSA signing algorithm fails at construction."""
+    ml_dsa_pem = key_class.generate().private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+
+    with pytest.raises(ConfigurationError, match="ML-DSA client assertions"):
+        ServerClient(
+            domain="auth0.local",
+            client_id="my_client",
+            client_assertion_signing_key=ml_dsa_pem,
+            client_assertion_signing_alg=alg,
+            secret="some-secret",
+        )
+
+
+def test_ml_dsa_signing_algorithm_rejected_when_jwt_library_supports_it():
+    """An ML-DSA algorithm is rejected even if the JWT library later registers it."""
+    jwt.register_algorithm("ML-DSA-65", jwt.algorithms.RSAAlgorithm(jwt.algorithms.RSAAlgorithm.SHA256))
+    try:
+        with pytest.raises(ConfigurationError, match="ML-DSA client assertions"):
+            ServerClient(
+                domain="auth0.local",
+                client_id="my_client",
+                client_assertion_signing_key=_generate_rsa_private_key_pem(),
+                client_assertion_signing_alg="ML-DSA-65",
+                secret="some-secret",
+            )
+    finally:
+        jwt.unregister_algorithm("ML-DSA-65")
 
 
 @pytest.mark.asyncio
